@@ -15,6 +15,8 @@ export interface CommentPin {
   review: boolean;
   done: boolean;
   edited: boolean;
+  linkedVideoId?: string | null;
+  linkedVideoSnapshotId?: string | null;
 }
 
 export interface DrawingElement {
@@ -48,13 +50,19 @@ export interface DrawingElement {
 export interface VideoSnapshot {
   id: string;
   time: number;
+  endTime?: number | null;
+  loop?: boolean;
   comment: string;
+  linkedPinId?: string | null;
 }
 
 export interface VideoRef {
+  id?: string;
   globalId: string;
   snapshots: VideoSnapshot[];
 }
+
+export type LayerVideoEntry = VideoRef | VideoRef[] | null;
 
 export interface ActorStateOption {
   id: string;
@@ -107,9 +115,9 @@ export interface WorkflowNode {
   drawings: DrawingElement[];
   mapDrawings: DrawingElement[];
   videos: {
-    enfoque: VideoRef | null;
-    accion: VideoRef | null;
-    descripcion: VideoRef | null;
+    enfoque: LayerVideoEntry;
+    accion: LayerVideoEntry;
+    descripcion: LayerVideoEntry;
   };
   actors?: NodeActorAssignment[];
   pinCounter: number;

@@ -98,6 +98,15 @@ import { CanvasTextCard } from './components/CanvasTextCard';
 import { ConnectionLines } from './components/ConnectionLines';
 import { LinePropertiesMenu } from './components/popovers/LinePropertiesMenu';
 import { TextPropertiesMenu } from './components/popovers/TextPropertiesMenu';
+import {
+  NodeLayerKey,
+  addVideoToLayer,
+  clearAllLinkedPinsFromVideos,
+  findLayerVideo,
+  getLayerVideos,
+  syncLayerVideoSnapshotPinLink,
+  updateLayerVideoSnapshots,
+} from './utils/videoPinLinks';
 import { LabelPickerPopover } from './components/popovers/LabelPickerPopover';
 import { CanvasContextMenu } from './components/popovers/CanvasContextMenu';
 import { LabelManagerModal } from './components/modals/LabelManagerModal';
@@ -315,8 +324,12 @@ export default function App() {
     pickForNodeId?: string | null;
   }>({ open: false });
   const [inspectedActor, setInspectedActor] = useState<ActorItem | null>(null);
-  const [videoSelectCol, setVideoSelectCol] = useState<'enfoque' | 'accion' | 'descripcion' | null>(null);
-  const [videoPlayerCol, setVideoPlayerCol] = useState<'enfoque' | 'accion' | 'descripcion' | null>(null);
+  const [videoSelectCol, setVideoSelectCol] = useState<NodeLayerKey | null>(null);
+  const [videoPlayerTarget, setVideoPlayerTarget] = useState<{
+    col: NodeLayerKey;
+    videoKey: string;
+    seekTime: number | null;
+  } | null>(null);
 
   const [archiveModalOpen, setArchiveModalOpen] = useState(false);
   const [labelManagerOpen, setLabelManagerOpen] = useState(false);
@@ -5180,7 +5193,13 @@ export default function App() {
             setSketchStudioState({ nodeId: activeNode.id, targetKind })
           }
           onOpenAddVideoToColumn={(col) => setVideoSelectCol(col)}
-          onOpenVideoPlayer={(col) => setVideoPlayerCol(col)}
+          onOpenVideoPlayer={(col, videoKey, seekTime) => {
+            setVideoPlayerTarget({
+              col,
+              videoKey,
+              seekTime: typeof seekTime === 'number' ? seekTime : null,
+            });
+          }}
           onUploadMainImage={(file) => {
             handleUploadNodeImage(activeNode.id, file, false).catch(() => {});
           }}
@@ -5195,6 +5214,7 @@ export default function App() {
       {pinningNode && (
         <PinningModal
           node={pinningNode}
+          globalVideos={appState.globalVideos}
           currentUserName={currentUser.name}
           isReadOnly={isReadOnly}
           onClose={() => {
@@ -5205,6 +5225,12 @@ export default function App() {
           onUpdateNode={handleUpdateNode}
           onRequestReplaceImage={() => {
             setReplaceWarningTarget({ nodeId: pinningNode.id, pendingUrl: null });
+          }}
+          onOpenVideoAtTimestamp={(layer, videoKey, seekTime) => {
+            const id = pinningNode.id;
+            setPinningNodeId(null);
+            setActiveEditNodeId(id);
+            setVideoPlayerTarget({ col: layer, videoKey, seekTime });
           }}
         />
       )}
@@ -5537,13 +5563,17 @@ export default function App() {
         <VideoSelectionModal
           videos={appState.globalVideos}
           columnTitle={videoSelectCol}
+          existingVideoIds={getLayerVideos(activeNode.videos, videoSelectCol).map((v) => v.globalId)}
           onClose={() => setVideoSelectCol(null)}
           onConfirm={(videoId) => {
-            const nextVideos = {
-              ...activeNode.videos,
-              [videoSelectCol]: { globalId: videoId, snapshots: [] },
-            };
-            handleUpdateNode(activeNode.id, { videos: nextVideos });
+            const { videos: nextVideos, alreadyExists } = addVideoToLayer(
+              activeNode.videos,
+              videoSelectCol,
+              videoId
+            );
+            if (!alreadyExists) {
+              handleUpdateNode(activeNode.id, { videos: nextVideos });
+            }
             setVideoSelectCol(null);
           }}
           onOpenVideoLib={() => {
@@ -5554,29 +5584,58 @@ export default function App() {
       )}
 
       {/* Video Player Modal with Timestamp Capture */}
-      {videoPlayerCol && activeNode && activeNode.videos?.[videoPlayerCol] && (
-        <VideoPlayerModal
-          videoRef={activeNode.videos[videoPlayerCol]!}
-          videoTitle={
-            appState.globalVideos.find((g) => g.id === activeNode.videos[videoPlayerCol]?.globalId)
-              ?.name || t('app.defaultVideoRef')
-          }
-          columnName={videoPlayerCol}
-          onClose={() => setVideoPlayerCol(null)}
-          onUpdateSnapshots={(snapshots) => {
-            const col = videoPlayerCol;
-            const updatedVideoRef = {
-              ...activeNode.videos[col]!,
-              snapshots,
-            };
-            const nextVideos = {
-              ...activeNode.videos,
-              [col]: updatedVideoRef,
-            };
-            handleUpdateNode(activeNode.id, { videos: nextVideos });
-          }}
-        />
-      )}
+      {videoPlayerTarget && activeNode && (() => {
+        const targetVideoRef = findLayerVideo(
+          activeNode.videos,
+          videoPlayerTarget.col,
+          videoPlayerTarget.videoKey
+        );
+        if (!targetVideoRef) return null;
+
+        return (
+          <VideoPlayerModal
+            videoRef={targetVideoRef}
+            videoTitle={
+              appState.globalVideos.find((g) => g.id === targetVideoRef.globalId)?.name ||
+              t('app.defaultVideoRef')
+            }
+            columnName={videoPlayerTarget.col}
+            layerPins={(activeNode.pins || []).filter((p) => p.type === videoPlayerTarget.col)}
+            isReadOnly={isReadOnly}
+            initialSeekTime={videoPlayerTarget.seekTime}
+            onClose={() => setVideoPlayerTarget(null)}
+            onUpdateSnapshots={(snapshots) => {
+              const { pins: nextPins, videos: nextVideos } = updateLayerVideoSnapshots({
+                pins: activeNode.pins || [],
+                videos: activeNode.videos,
+                layer: videoPlayerTarget.col,
+                videoKey: videoPlayerTarget.videoKey,
+                snapshots,
+              });
+              handleUpdateNode(
+                activeNode.id,
+                nextPins !== activeNode.pins
+                  ? { videos: nextVideos, pins: nextPins }
+                  : { videos: nextVideos }
+              );
+            }}
+            onLinkSnapshotPin={(snapshotId, pinId) => {
+              const { pins: syncedPins, videos: syncedVideos } = syncLayerVideoSnapshotPinLink({
+                pins: activeNode.pins || [],
+                videos: activeNode.videos,
+                layer: videoPlayerTarget.col,
+                videoKey: videoPlayerTarget.videoKey,
+                snapshotId,
+                pinId,
+              });
+              handleUpdateNode(activeNode.id, {
+                pins: syncedPins,
+                videos: syncedVideos,
+              });
+            }}
+          />
+        );
+      })()}
 
       {/* Replace Image Choice Warning */}
       {replaceWarningTarget && (
@@ -5592,6 +5651,7 @@ export default function App() {
                   pins: [],
                   drawings: [],
                   pinCounter: 0,
+                  videos: clearAllLinkedPinsFromVideos(node.videos),
                 });
               } else {
                 handleUpdateNode(nodeId, { image: pendingUrl });

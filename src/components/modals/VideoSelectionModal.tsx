@@ -6,6 +6,7 @@ import { useLanguage } from '../../hooks/useLanguage';
 interface VideoSelectionModalProps {
   videos: GlobalVideo[];
   columnTitle: string;
+  existingVideoIds?: string[];
   onClose: () => void;
   onConfirm: (videoId: string) => void;
   onOpenVideoLib: () => void;
@@ -14,6 +15,7 @@ interface VideoSelectionModalProps {
 export const VideoSelectionModal: React.FC<VideoSelectionModalProps> = ({
   videos,
   columnTitle,
+  existingVideoIds = [],
   onClose,
   onConfirm,
   onOpenVideoLib,
@@ -55,15 +57,20 @@ export const VideoSelectionModal: React.FC<VideoSelectionModalProps> = ({
             </div>
           ) : (
             videos.map((v) => {
+              const isAlreadyAdded = existingVideoIds.includes(v.id);
               const isSelected = selectedId === v.id;
               return (
                 <div
                   key={v.id}
-                  onClick={() => setSelectedId(v.id)}
-                  className={`flex items-center gap-3 p-2 rounded-xl border cursor-pointer transition-all ${
-                    isSelected
-                      ? 'bg-blue-600/12 border-blue-600 ring-1 ring-blue-600 dark:bg-blue-600/10 dark:border-blue-500 dark:ring-blue-500'
-                      : 'bg-[#e0dbd0] border-[#c8c3b6] hover:border-[#8f897d] dark:bg-neutral-950 dark:border-neutral-800 dark:hover:border-neutral-700'
+                  onClick={() => {
+                    if (!isAlreadyAdded) setSelectedId(v.id);
+                  }}
+                  className={`flex items-center gap-3 p-2 rounded-xl border transition-all ${
+                    isAlreadyAdded
+                      ? 'bg-[#e0dbd0]/60 border-[#c8c3b6]/70 opacity-65 cursor-default dark:bg-neutral-950/60 dark:border-neutral-800/70'
+                      : isSelected
+                      ? 'bg-blue-600/12 border-blue-600 ring-1 ring-blue-600 cursor-pointer dark:bg-blue-600/10 dark:border-blue-500 dark:ring-blue-500'
+                      : 'bg-[#e0dbd0] border-[#c8c3b6] hover:border-[#8f897d] cursor-pointer dark:bg-neutral-950 dark:border-neutral-800 dark:hover:border-neutral-700'
                   }`}
                 >
                   <img
@@ -77,7 +84,13 @@ export const VideoSelectionModal: React.FC<VideoSelectionModalProps> = ({
                       {t('videoSelect.youtubeId', { id: v.id })}
                     </p>
                   </div>
-                  {isSelected && <Check className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mr-1" />}
+                  {isAlreadyAdded ? (
+                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#dcd7cc] dark:bg-neutral-800 text-[#5c584e] dark:text-neutral-400 shrink-0">
+                      {t('videoSelect.alreadyAdded')}
+                    </span>
+                  ) : (
+                    isSelected && <Check className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mr-1" />
+                  )}
                 </div>
               );
             })

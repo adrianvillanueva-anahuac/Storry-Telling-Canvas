@@ -1,9 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CommentPin, DrawingElement, WorkflowNode } from '../../types/workflow';
-import { X } from 'lucide-react';
+import { CommentPin, DrawingElement, GlobalVideo, WorkflowNode } from '../../types/workflow';
+import { ExternalLink, Link2, Play, Repeat, Unlink, Video, X } from 'lucide-react';
 import { DrawingToolsBar } from './DrawingToolsBar';
 import { ResolvedImg } from '../ResolvedImg';
+import { VideoRangePreviewPlayer } from '../VideoRangePreviewPlayer';
 import { useLanguage } from '../../hooks/useLanguage';
+import {
+  NodeLayerKey,
+  createSnapshotAndLinkPin,
+  formatSnapshotRange,
+  getLayerVideos,
+  getLinkedVideoAndSnapshotForPin,
+  getVideoRefKey,
+  isSnapshotLoopEnabled,
+  parseVideoTimestamp,
+  syncLayerVideoSnapshotPinLink,
+  unlinkPinFromLayerVideos,
+  updateLayerVideoSnapshotLoop,
+} from '../../utils/videoPinLinks';
 import {
   DrawingToolType,
   SvgPoint,
@@ -19,11 +33,13 @@ import {
 
 interface PinningModalProps {
   node: WorkflowNode;
+  globalVideos: GlobalVideo[];
   currentUserName: string;
   isReadOnly: boolean;
   onClose: () => void;
   onUpdateNode: (nodeId: string, updates: Partial<WorkflowNode>) => void;
   onRequestReplaceImage: () => void;
+  onOpenVideoAtTimestamp?: (layer: NodeLayerKey, videoKey: string, seekTime: number) => void;
 }
 
 const LAYER_COLORS = {
@@ -70,14 +86,16 @@ export const getFigureBBox = (fig: DrawingElement | undefined) => {
 
 export const PinningModal: React.FC<PinningModalProps> = ({
   node,
+  globalVideos,
   currentUserName,
   isReadOnly,
   onClose,
   onUpdateNode,
   onRequestReplaceImage,
+  onOpenVideoAtTimestamp,
 }) => {
   const { t, tColumn } = useLanguage();
-  const [activeLayer, setActiveLayer] = useState<'enfoque' | 'accion' | 'descripcion'>('enfoque');
+  const [activeLayer, setActiveLayer] = useState<NodeLayerKey>('enfoque');
   const [activeTool, setActiveTool] = useState<DrawingToolType>('none');
   const [pencilThickness, setPencilThickness] = useState(4);
   const [strokeColor, setStrokeColor] = useState<string>(LAYER_COLORS.enfoque);
@@ -86,9 +104,52 @@ export const PinningModal: React.FC<PinningModalProps> = ({
   // Pin creation popup state
   const [popupPos, setPopupPos] = useState<{ x: number; y: number; pctX: number; pctY: number } | null>(null);
   const [popupText, setPopupText] = useState('');
+  const [popupSelectedVideoKey, setPopupSelectedVideoKey] = useState<string>('');
+  const [popupSelectedSnapshotId, setPopupSelectedSnapshotId] = useState<string>('');
+  const [popupNewTimestamp, setPopupNewTimestamp] = useState<string>('0:00');
+  const [popupNewMarkNote, setPopupNewMarkNote] = useState<string>('');
+  const [popupTimestampError, setPopupTimestampError] = useState<string | null>(null);
 
-  // Tooltip state for pins
-  const [hoveredPin, setHoveredPin] = useState<{ text: string; x: number; y: number } | null>(null);
+  // Existing pin video-link edit popover state
+  const [editingLinkPin, setEditingLinkPin] = useState<{ pinId: string; x: number; y: number } | null>(null);
+  const [editLinkSelectedVideoKey, setEditLinkSelectedVideoKey] = useState<string>('');
+  const [editLinkSnapshotId, setEditLinkSnapshotId] = useState<string>('');
+  const [editLinkNewTimestamp, setEditLinkNewTimestamp] = useState<string>('0:00');
+  const [editLinkNewMarkNote, setEditLinkNewMarkNote] = useState<string>('');
+  const [editLinkError, setEditLinkError] = useState<string | null>(null);
+
+  // Hover tooltip / roll-over video preview state for pins
+  const [hoveredPin, setHoveredPin] = useState<{
+    pinId: string;
+    x: number;
+    y: number;
+    pinBottomY: number;
+  } | null>(null);
+  const [previewLoopOverrides, setPreviewLoopOverrides] = useState<Record<string, boolean>>({});
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
+  const cancelHoverClose = () => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  };
+
+  const scheduleHoverClose = () => {
+    cancelHoverClose();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      setHoveredPin(null);
+      hoverCloseTimerRef.current = null;
+    }, 240);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverCloseTimerRef.current !== null) {
+        window.clearTimeout(hoverCloseTimerRef.current);
+      }
+    };
+  }, []);
 
   // Drawing path / drag-shape state
   const [isDrawingPath, setIsDrawingPath] = useState(false);
@@ -131,6 +192,19 @@ export const PinningModal: React.FC<PinningModalProps> = ({
   const initialDistRef = useRef<number>(1);
   const initialAngleRef = useRef<number>(0);
   const suppressPinClickRef = useRef<boolean>(false);
+  const pinPointerDownRef = useRef<{
+    pinId: string;
+    clientX: number;
+    clientY: number;
+    moved: boolean;
+    rectX: number;
+    rectY: number;
+  } | null>(null);
+
+  const activeLayerVideos = getLayerVideos(node.videos, activeLayer);
+  const hasActiveLayerVideos = activeLayerVideos.length > 0;
+  const getVideoTitleByGlobalId = (globalId: string) =>
+    globalVideos.find((g) => g.id === globalId)?.name || t('dashboard.videoRef');
 
   // Preload image dimensions immediately so viewBox is stable from frame 0
   useEffect(() => {
@@ -242,7 +316,13 @@ export const PinningModal: React.FC<PinningModalProps> = ({
     }
 
     if (hoveredPin) {
+      cancelHoverClose();
       setHoveredPin(null);
+    }
+
+    if (editingLinkPin) {
+      setEditingLinkPin(null);
+      return;
     }
 
     // Deselect figure when clicking canvas
@@ -258,6 +338,27 @@ export const PinningModal: React.FC<PinningModalProps> = ({
 
     setPopupPos({ x: e.clientX, y: e.clientY, pctX, pctY });
     setPopupText('');
+    setPopupSelectedVideoKey(activeLayerVideos[0] ? getVideoRefKey(activeLayerVideos[0]) : '');
+    setPopupSelectedSnapshotId('');
+    setPopupNewTimestamp('0:00');
+    setPopupNewMarkNote('');
+    setPopupTimestampError(null);
+  };
+
+  const openExistingPinLinkPopover = (pin: CommentPin, x: number, y: number) => {
+    if (isReadOnly || !hasActiveLayerVideos) return;
+    const currentMatch = getLinkedVideoAndSnapshotForPin(pin, node.videos);
+    cancelHoverClose();
+    setHoveredPin(null);
+    setPopupPos(null);
+    setEditingLinkPin({ pinId: pin.id, x, y });
+    setEditLinkSelectedVideoKey(
+      currentMatch?.videoKey || (activeLayerVideos[0] ? getVideoRefKey(activeLayerVideos[0]) : '')
+    );
+    setEditLinkSnapshotId(currentMatch?.snapshot.id || '');
+    setEditLinkNewTimestamp('0:00');
+    setEditLinkNewMarkNote('');
+    setEditLinkError(null);
   };
 
   const handleSavePin = () => {
@@ -276,17 +377,130 @@ export const PinningModal: React.FC<PinningModalProps> = ({
       review: false,
       done: false,
       edited: false,
+      linkedVideoId: null,
+      linkedVideoSnapshotId: null,
     };
 
-    const nextPins = [...pins, newPin];
-    setPins(nextPins);
-    onUpdateNode(node.id, {
-      pins: nextPins,
-      pinCounter: nextCounter,
-    });
+    const selectedVideoKey =
+      popupSelectedVideoKey || (activeLayerVideos[0] ? getVideoRefKey(activeLayerVideos[0]) : '');
+
+    if (hasActiveLayerVideos && selectedVideoKey && popupSelectedSnapshotId) {
+      const basePins = [...pins, newPin];
+      if (popupSelectedSnapshotId === '__new__') {
+        const parsedTime = parseVideoTimestamp(popupNewTimestamp);
+        if (parsedTime === null) {
+          setPopupTimestampError(t('pinning.invalidTimestamp'));
+          return;
+        }
+        const { pins: syncedPins, videos: syncedVideos } = createSnapshotAndLinkPin({
+          pins: basePins,
+          videos: node.videos,
+          layer: activeLayer,
+          videoKey: selectedVideoKey,
+          time: parsedTime,
+          comment: popupNewMarkNote.trim() || newPin.text,
+          pinId: newPin.id,
+        });
+        setPins(syncedPins);
+        onUpdateNode(node.id, {
+          pins: syncedPins,
+          pinCounter: nextCounter,
+          videos: syncedVideos,
+        });
+      } else {
+        const { pins: syncedPins, videos: syncedVideos } = syncLayerVideoSnapshotPinLink({
+          pins: basePins,
+          videos: node.videos,
+          layer: activeLayer,
+          videoKey: selectedVideoKey,
+          snapshotId: popupSelectedSnapshotId,
+          pinId: newPin.id,
+        });
+        setPins(syncedPins);
+        onUpdateNode(node.id, {
+          pins: syncedPins,
+          pinCounter: nextCounter,
+          videos: syncedVideos,
+        });
+      }
+    } else {
+      const nextPins = [...pins, newPin];
+      setPins(nextPins);
+      onUpdateNode(node.id, {
+        pins: nextPins,
+        pinCounter: nextCounter,
+      });
+    }
 
     setPopupPos(null);
     setPopupText('');
+    setPopupSelectedSnapshotId('');
+    setPopupNewTimestamp('0:00');
+    setPopupNewMarkNote('');
+    setPopupTimestampError(null);
+  };
+
+  const handleSaveExistingPinLink = () => {
+    if (!editingLinkPin || !hasActiveLayerVideos) return;
+    const targetPin = pins.find((p) => p.id === editingLinkPin.pinId);
+    if (!targetPin) {
+      setEditingLinkPin(null);
+      return;
+    }
+
+    if (!editLinkSnapshotId) {
+      const { pins: nextPins, videos: nextVideos } = unlinkPinFromLayerVideos({
+        pins,
+        videos: node.videos,
+        pinId: targetPin.id,
+        layer: activeLayer,
+      });
+      setPins(nextPins);
+      onUpdateNode(node.id, { pins: nextPins, videos: nextVideos });
+      setEditingLinkPin(null);
+      return;
+    }
+
+    const selectedVideoKey =
+      editLinkSelectedVideoKey ||
+      (activeLayerVideos[0] ? getVideoRefKey(activeLayerVideos[0]) : '');
+    if (!selectedVideoKey) {
+      setEditingLinkPin(null);
+      return;
+    }
+
+    if (editLinkSnapshotId === '__new__') {
+      const parsedTime = parseVideoTimestamp(editLinkNewTimestamp);
+      if (parsedTime === null) {
+        setEditLinkError(t('pinning.invalidTimestamp'));
+        return;
+      }
+      const { pins: nextPins, videos: nextVideos } = createSnapshotAndLinkPin({
+        pins,
+        videos: node.videos,
+        layer: activeLayer,
+        videoKey: selectedVideoKey,
+        time: parsedTime,
+        comment: editLinkNewMarkNote.trim() || targetPin.text,
+        pinId: targetPin.id,
+      });
+      setPins(nextPins);
+      onUpdateNode(node.id, { pins: nextPins, videos: nextVideos });
+      setEditingLinkPin(null);
+      return;
+    }
+
+    const { pins: syncedPins, videos: syncedVideos } = syncLayerVideoSnapshotPinLink({
+      pins,
+      videos: node.videos,
+      layer: activeLayer,
+      videoKey: selectedVideoKey,
+      snapshotId: editLinkSnapshotId,
+      pinId: targetPin.id,
+    });
+    setPins(syncedPins);
+    onUpdateNode(node.id, { pins: syncedPins, videos: syncedVideos });
+    setEditingLinkPin(null);
   };
 
   // Spawn Figure Stamp
@@ -519,6 +733,15 @@ export const PinningModal: React.FC<PinningModalProps> = ({
     }
 
     if (draggingPinId && imageWrapperRef.current) {
+      const down = pinPointerDownRef.current;
+      if (down && down.pinId === draggingPinId) {
+        const dist = Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY);
+        if (!down.moved && dist < 5) {
+          return;
+        }
+        down.moved = true;
+      }
+      if (isReadOnly) return;
       suppressPinClickRef.current = true;
       const rect = imageWrapperRef.current.getBoundingClientRect();
       const pctX = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
@@ -677,9 +900,20 @@ export const PinningModal: React.FC<PinningModalProps> = ({
     }
 
     if (draggingPinId) {
+      const down = pinPointerDownRef.current;
+      const wasMoved = Boolean(down && down.pinId === draggingPinId && down.moved);
+      const clickedPin = !wasMoved ? pins.find((p) => p.id === draggingPinId) || null : null;
+
       setDraggingPinId(null);
+      pinPointerDownRef.current = null;
       suppressPinClickRef.current = true;
-      onUpdateNode(node.id, { pins });
+
+      if (wasMoved && !isReadOnly) {
+        onUpdateNode(node.id, { pins });
+      } else if (clickedPin && !isReadOnly && hasActiveLayerVideos && down) {
+        openExistingPinLinkPopover(clickedPin, down.rectX, down.rectY);
+      }
+
       setTimeout(() => {
         suppressPinClickRef.current = false;
       }, 300);
@@ -767,6 +1001,10 @@ export const PinningModal: React.FC<PinningModalProps> = ({
                 setActiveLayer(layer);
                 setStrokeColor(LAYER_COLORS[layer]);
                 setActiveFigureId(null);
+                setPopupPos(null);
+                setEditingLinkPin(null);
+                cancelHoverClose();
+                setHoveredPin(null);
               }}
               style={{
                 backgroundColor: isActive ? color : 'transparent',
@@ -1088,6 +1326,8 @@ export const PinningModal: React.FC<PinningModalProps> = ({
           const isVisible = pin.type === activeLayer;
           if (!isVisible) return null;
           const isPinInteractive = activeTool === 'none';
+          const linkedMatch = getLinkedVideoAndSnapshotForPin(pin, node.videos);
+          const hasLinkedVideo = Boolean(linkedMatch);
 
           return (
             <div
@@ -1095,19 +1335,39 @@ export const PinningModal: React.FC<PinningModalProps> = ({
               style={{ left: `${pin.x}%`, top: `${pin.y}%` }}
               onMouseEnter={(e) => {
                 if (!isPinInteractive) return;
+                cancelHoverClose();
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                setHoveredPin({ text: pin.text, x: rect.left + rect.width / 2, y: rect.top - 8 });
+                setHoveredPin({
+                  pinId: pin.id,
+                  x: rect.left + rect.width / 2,
+                  y: rect.top - 8,
+                  pinBottomY: rect.bottom,
+                });
               }}
               onMouseLeave={() => {
                 if (!isPinInteractive) return;
-                setHoveredPin(null);
+                if (hasLinkedVideo) {
+                  scheduleHoverClose();
+                } else {
+                  cancelHoverClose();
+                  setHoveredPin(null);
+                }
               }}
               onPointerDown={(e) => {
                 if (!isPinInteractive) return;
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
                 e.stopPropagation();
-                setDraggingPinId(pin.id);
+                cancelHoverClose();
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                setHoveredPin({ text: pin.text, x: rect.left + rect.width / 2, y: rect.top - 8 });
+                pinPointerDownRef.current = {
+                  pinId: pin.id,
+                  clientX: e.clientX,
+                  clientY: e.clientY,
+                  moved: false,
+                  rectX: rect.left + rect.width / 2,
+                  rectY: rect.top - 8,
+                };
+                setDraggingPinId(pin.id);
               }}
               onClick={(e) => {
                 if (!isPinInteractive) return;
@@ -1120,6 +1380,14 @@ export const PinningModal: React.FC<PinningModalProps> = ({
               }`}
             >
               <span>{pin.num}</span>
+              {hasLinkedVideo && linkedMatch && (
+                <span
+                  className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 rounded-full bg-neutral-950 text-white border border-white flex items-center justify-center shadow"
+                  title={`${formatSnapshotRange(linkedMatch.snapshot)} · ${getVideoTitleByGlobalId(linkedMatch.videoRef.globalId)}`}
+                >
+                  <Play className="w-2 h-2 fill-current ml-0.5" />
+                </span>
+              )}
             </div>
           );
         })}
@@ -1133,8 +1401,10 @@ export const PinningModal: React.FC<PinningModalProps> = ({
           setFigureMenuOpen(false);
           if (tool !== 'none') {
             setActiveFigureId(null);
+            cancelHoverClose();
             setHoveredPin(null);
             setPopupPos(null);
+            setEditingLinkPin(null);
           }
         }}
         figureMenuOpen={figureMenuOpen}
@@ -1142,8 +1412,10 @@ export const PinningModal: React.FC<PinningModalProps> = ({
           setActiveTool('figure');
           setFigureMenuOpen((prev) => !prev);
           setActiveFigureId(null);
+          cancelHoverClose();
           setHoveredPin(null);
           setPopupPos(null);
+          setEditingLinkPin(null);
         }}
         onSpawnFigure={spawnFigure}
         strokeThickness={pencilThickness}
@@ -1157,62 +1429,482 @@ export const PinningModal: React.FC<PinningModalProps> = ({
       />
 
       {/* Pin Creation Popup Dialog */}
-      {popupPos && (
-        <>
-          <div className="fixed inset-0 z-50" onPointerDown={() => setPopupPos(null)} onClick={() => setPopupPos(null)} />
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            style={{
-              left: typeof window !== 'undefined' ? Math.max(152, Math.min(popupPos.x, window.innerWidth - 152)) : popupPos.x,
-              top: typeof window !== 'undefined' ? Math.max(220, popupPos.y) : popupPos.y,
-            }}
-            className="fixed z-50 w-72 max-w-[calc(100vw-1rem)] bg-[#ebe7de] dark:bg-neutral-900 border border-[#c3beb1] dark:border-neutral-700/80 rounded-2xl shadow-2xl p-3.5 space-y-3 backdrop-blur-md -translate-x-1/2 -translate-y-full mb-3"
-          >
-            <div className="flex items-center justify-between border-b border-[#d4cfc3] dark:border-neutral-800 pb-2">
-              <span className="font-semibold text-xs text-[#2b2924] dark:text-neutral-200">
-                {t('pinning.createPinTitle', { layer: tColumn(activeLayer).toUpperCase() })}
-              </span>
-              <span className="text-[10px] text-[#5c584e] dark:text-neutral-400">
-                {t('pinning.byAuthor', { author: currentUserName })}
-              </span>
-            </div>
+      {popupPos && (() => {
+        const selectedPopupVideo =
+          activeLayerVideos.find((v) => getVideoRefKey(v) === popupSelectedVideoKey) ||
+          activeLayerVideos[0] ||
+          null;
+        const selectedPopupSnapshots = selectedPopupVideo?.snapshots || [];
 
-            <textarea
-              value={popupText}
-              onChange={(e) => setPopupText(e.target.value)}
-              placeholder={t('pinning.notePlaceholder')}
-              rows={3}
-              autoFocus
-              className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-xl p-2 text-xs text-[#2b2924] dark:text-neutral-200 placeholder:text-[#757065] dark:placeholder:text-neutral-600 outline-none focus:border-blue-500 resize-none"
+        return (
+          <>
+            <div className="fixed inset-0 z-50" onPointerDown={() => setPopupPos(null)} onClick={() => setPopupPos(null)} />
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              style={{
+                left: typeof window !== 'undefined' ? Math.max(168, Math.min(popupPos.x, window.innerWidth - 168)) : popupPos.x,
+                top: typeof window !== 'undefined' ? Math.max(hasActiveLayerVideos ? 360 : 220, popupPos.y) : popupPos.y,
+              }}
+              className="fixed z-50 w-80 max-w-[calc(100vw-1rem)] bg-[#ebe7de] dark:bg-neutral-900 border border-[#c3beb1] dark:border-neutral-700/80 rounded-2xl shadow-2xl p-3.5 space-y-3 backdrop-blur-md -translate-x-1/2 -translate-y-full mb-3"
+            >
+              <div className="flex items-center justify-between border-b border-[#d4cfc3] dark:border-neutral-800 pb-2">
+                <span className="font-semibold text-xs text-[#2b2924] dark:text-neutral-200">
+                  {t('pinning.createPinTitle', { layer: tColumn(activeLayer).toUpperCase() })}
+                </span>
+                <span className="text-[10px] text-[#5c584e] dark:text-neutral-400">
+                  {t('pinning.byAuthor', { author: currentUserName })}
+                </span>
+              </div>
+
+              <textarea
+                value={popupText}
+                onChange={(e) => setPopupText(e.target.value)}
+                placeholder={t('pinning.notePlaceholder')}
+                rows={3}
+                autoFocus
+                className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-xl p-2 text-xs text-[#2b2924] dark:text-neutral-200 placeholder:text-[#757065] dark:placeholder:text-neutral-600 outline-none focus:border-blue-500 resize-none"
+              />
+
+              {hasActiveLayerVideos && selectedPopupVideo && (
+                <div className="space-y-1.5 pt-2 border-t border-[#d4cfc3] dark:border-neutral-800">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-[#3a362e] dark:text-neutral-300 flex items-center gap-1 shrink-0">
+                      <Video className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                      <span>{t('pinning.linkVideoLabel')}</span>
+                    </span>
+                    {activeLayerVideos.length === 1 && (
+                      <span className="text-[10px] text-[#5c584e] dark:text-neutral-400 truncate">
+                        {getVideoTitleByGlobalId(selectedPopupVideo.globalId)}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeLayerVideos.length > 1 && (
+                    <select
+                      value={getVideoRefKey(selectedPopupVideo)}
+                      onChange={(e) => {
+                        setPopupSelectedVideoKey(e.target.value);
+                        setPopupSelectedSnapshotId('');
+                        setPopupTimestampError(null);
+                      }}
+                      className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1.5 text-[11px] text-[#2b2924] dark:text-neutral-200 outline-none focus:border-blue-500"
+                    >
+                      {activeLayerVideos.map((vRef) => {
+                        const vKey = getVideoRefKey(vRef);
+                        return (
+                          <option key={vKey} value={vKey}>
+                            {getVideoTitleByGlobalId(vRef.globalId)}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
+
+                  <select
+                    value={popupSelectedSnapshotId}
+                    onChange={(e) => {
+                      setPopupSelectedSnapshotId(e.target.value);
+                      setPopupTimestampError(null);
+                    }}
+                    className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1.5 text-[11px] text-[#2b2924] dark:text-neutral-200 outline-none focus:border-blue-500"
+                  >
+                    <option value="">{t('pinning.noVideoMark')}</option>
+                    {selectedPopupSnapshots.map((snap) => {
+                      const snapComment =
+                        snap.comment.length > 34 ? `${snap.comment.slice(0, 34)}…` : snap.comment;
+                      const linkedOtherPin = snap.linkedPinId
+                        ? pins.find((p) => p.id === snap.linkedPinId)
+                        : null;
+                      const pinSuffix = linkedOtherPin ? ` (#${linkedOtherPin.num})` : '';
+                      return (
+                        <option key={snap.id} value={snap.id}>
+                          {`${formatSnapshotRange(snap)} · ${snapComment}${pinSuffix}`}
+                        </option>
+                      );
+                    })}
+                    <option value="__new__">{t('pinning.createNewMarkOption')}</option>
+                  </select>
+
+                  {popupSelectedSnapshotId === '__new__' && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={popupNewTimestamp}
+                          onChange={(e) => {
+                            setPopupNewTimestamp(e.target.value);
+                            setPopupTimestampError(null);
+                          }}
+                          placeholder={t('pinning.timestampPlaceholder')}
+                          className="w-24 bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1 text-[11px] font-mono text-[#2b2924] dark:text-neutral-200 outline-none focus:border-blue-500"
+                        />
+                        <input
+                          type="text"
+                          value={popupNewMarkNote}
+                          onChange={(e) => setPopupNewMarkNote(e.target.value)}
+                          placeholder={t('pinning.markNotePlaceholder')}
+                          className="flex-1 min-w-0 bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1 text-[11px] text-[#2b2924] dark:text-neutral-200 placeholder:text-[#757065] dark:placeholder:text-neutral-600 outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      {popupTimestampError && (
+                        <p className="text-[10px] text-red-600 dark:text-red-400">{popupTimestampError}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#d4cfc3] dark:border-neutral-800">
+                <button
+                  onClick={() => setPopupPos(null)}
+                  className="px-3 py-1 text-xs text-[#5c584e] hover:text-[#1f1d18] dark:text-neutral-400 dark:hover:text-neutral-200 font-medium cursor-pointer"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  onClick={handleSavePin}
+                  className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg shadow-sm transition-colors cursor-pointer"
+                >
+                  {t('pinning.savePin')}
+                </button>
+              </div>
+            </div>
+          </>
+        );
+      })()}
+
+      {/* Existing Pin Video-Link Popover */}
+      {editingLinkPin && hasActiveLayerVideos && (() => {
+        const targetPin = pins.find((p) => p.id === editingLinkPin.pinId);
+        if (!targetPin) return null;
+        const currentMatch = getLinkedVideoAndSnapshotForPin(targetPin, node.videos);
+        const selectedEditVideo =
+          activeLayerVideos.find((v) => getVideoRefKey(v) === editLinkSelectedVideoKey) ||
+          activeLayerVideos[0];
+        const selectedEditSnapshots = selectedEditVideo?.snapshots || [];
+
+        return (
+          <>
+            <div
+              className="fixed inset-0 z-50"
+              onPointerDown={() => setEditingLinkPin(null)}
+              onClick={() => setEditingLinkPin(null)}
             />
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              style={{
+                left:
+                  typeof window !== 'undefined'
+                    ? Math.max(168, Math.min(editingLinkPin.x, window.innerWidth - 168))
+                    : editingLinkPin.x,
+                top: typeof window !== 'undefined' ? Math.max(300, editingLinkPin.y) : editingLinkPin.y,
+              }}
+              className="fixed z-50 w-80 max-w-[calc(100vw-1rem)] bg-[#ebe7de] dark:bg-neutral-900 border border-[#c3beb1] dark:border-neutral-700/80 rounded-2xl shadow-2xl p-3.5 space-y-2.5 backdrop-blur-md -translate-x-1/2 -translate-y-full mb-3"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[#d4cfc3] dark:border-neutral-800 pb-2">
+                <span className="font-semibold text-xs text-[#2b2924] dark:text-neutral-200 flex items-center gap-1.5 truncate">
+                  <Link2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span className="truncate">
+                    {t('pinning.linkExistingPinTitle', { num: targetPin.num })}
+                  </span>
+                </span>
+                {activeLayerVideos.length === 1 && selectedEditVideo && (
+                  <span className="text-[10px] text-[#5c584e] dark:text-neutral-400 truncate max-w-[120px]">
+                    {getVideoTitleByGlobalId(selectedEditVideo.globalId)}
+                  </span>
+                )}
+              </div>
 
-            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#d4cfc3] dark:border-neutral-800">
-              <button
-                onClick={() => setPopupPos(null)}
-                className="px-3 py-1 text-xs text-[#5c584e] hover:text-[#1f1d18] dark:text-neutral-400 dark:hover:text-neutral-200 font-medium cursor-pointer"
+              <p className="text-[11px] text-[#3a362e] dark:text-neutral-300 line-clamp-2">
+                {targetPin.text}
+              </p>
+
+              {activeLayerVideos.length > 1 && selectedEditVideo && (
+                <select
+                  value={getVideoRefKey(selectedEditVideo)}
+                  onChange={(e) => {
+                    setEditLinkSelectedVideoKey(e.target.value);
+                    setEditLinkSnapshotId('');
+                    setEditLinkError(null);
+                  }}
+                  className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1.5 text-[11px] text-[#2b2924] dark:text-neutral-200 outline-none focus:border-blue-500"
+                >
+                  {activeLayerVideos.map((vRef) => {
+                    const vKey = getVideoRefKey(vRef);
+                    return (
+                      <option key={vKey} value={vKey}>
+                        {getVideoTitleByGlobalId(vRef.globalId)}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
+
+              <select
+                value={editLinkSnapshotId}
+                onChange={(e) => {
+                  setEditLinkSnapshotId(e.target.value);
+                  setEditLinkError(null);
+                }}
+                className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1.5 text-[11px] text-[#2b2924] dark:text-neutral-200 outline-none focus:border-blue-500"
               >
-                {t('common.cancel')}
-              </button>
-              <button
-                onClick={handleSavePin}
-                className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg shadow-sm transition-colors cursor-pointer"
-              >
-                {t('pinning.savePin')}
-              </button>
+                <option value="">{t('pinning.noVideoMark')}</option>
+                {selectedEditSnapshots.map((snap) => {
+                  const snapComment =
+                    snap.comment.length > 34 ? `${snap.comment.slice(0, 34)}…` : snap.comment;
+                  const linkedOtherPin =
+                    snap.linkedPinId && snap.linkedPinId !== targetPin.id
+                      ? pins.find((p) => p.id === snap.linkedPinId)
+                      : null;
+                  const pinSuffix = linkedOtherPin ? ` (#${linkedOtherPin.num})` : '';
+                  return (
+                    <option key={snap.id} value={snap.id}>
+                      {`${formatSnapshotRange(snap)} · ${snapComment}${pinSuffix}`}
+                    </option>
+                  );
+                })}
+                <option value="__new__">{t('pinning.createNewMarkOption')}</option>
+              </select>
+
+              {editLinkSnapshotId === '__new__' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={editLinkNewTimestamp}
+                      onChange={(e) => {
+                        setEditLinkNewTimestamp(e.target.value);
+                        setEditLinkError(null);
+                      }}
+                      placeholder={t('pinning.timestampPlaceholder')}
+                      className="w-24 bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1 text-[11px] font-mono text-[#2b2924] dark:text-neutral-200 outline-none focus:border-blue-500"
+                    />
+                    <input
+                      type="text"
+                      value={editLinkNewMarkNote}
+                      onChange={(e) => setEditLinkNewMarkNote(e.target.value)}
+                      placeholder={t('pinning.markNotePlaceholder')}
+                      className="flex-1 min-w-0 bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-700 rounded-lg px-2 py-1 text-[11px] text-[#2b2924] dark:text-neutral-200 placeholder:text-[#757065] dark:placeholder:text-neutral-600 outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  {editLinkError && (
+                    <p className="text-[10px] text-red-600 dark:text-red-400">{editLinkError}</p>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#d4cfc3] dark:border-neutral-800">
+                {currentMatch ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditLinkSnapshotId('');
+                      const { pins: nextPins, videos: nextVideos } = unlinkPinFromLayerVideos({
+                        pins,
+                        videos: node.videos,
+                        pinId: targetPin.id,
+                        layer: activeLayer,
+                      });
+                      setPins(nextPins);
+                      onUpdateNode(node.id, { pins: nextPins, videos: nextVideos });
+                      setEditingLinkPin(null);
+                    }}
+                    className="text-[11px] text-red-700 hover:text-red-900 dark:text-red-400 dark:hover:text-red-300 flex items-center gap-1 font-medium cursor-pointer"
+                  >
+                    <Unlink className="w-3 h-3" />
+                    <span>{t('pinning.unlinkVideo')}</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingLinkPin(null)}
+                    className="px-2.5 py-1 text-xs text-[#5c584e] hover:text-[#1f1d18] dark:text-neutral-400 dark:hover:text-neutral-200 font-medium cursor-pointer"
+                  >
+                    {t('common.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveExistingPinLink}
+                    className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg shadow-sm transition-colors cursor-pointer"
+                  >
+                    {t('pinning.saveLink')}
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
-        </>
-      )}
+          </>
+        );
+      })()}
 
-      {/* Hover Tooltip for existing pins */}
-      {hoveredPin && !popupPos && (
-        <div
-          style={{ left: hoveredPin.x, top: hoveredPin.y }}
-          className="fixed z-50 pointer-events-none -translate-x-1/2 -translate-y-full mb-2 px-3 py-1.5 rounded-lg bg-[#ebe7de]/95 dark:bg-neutral-900/95 border border-[#c3beb1] dark:border-neutral-700/80 text-[#2b2924] dark:text-white text-xs font-medium max-w-xs shadow-2xl backdrop-blur-sm"
-        >
-          {hoveredPin.text}
-        </div>
-      )}
+      {/* Roll-over Video Preview Card or Text Tooltip for existing pins */}
+      {hoveredPin && !popupPos && !editingLinkPin && !draggingPinId && (() => {
+        const livePin = pins.find((p) => p.id === hoveredPin.pinId);
+        if (!livePin) return null;
+
+        const linkedMatch = getLinkedVideoAndSnapshotForPin(livePin, node.videos);
+
+        if (linkedMatch) {
+          const { videoRef, videoKey, snapshot: linkedSnap } = linkedMatch;
+          const pinVideoId = videoRef.globalId;
+          const pinVideoTitle = getVideoTitleByGlobalId(pinVideoId);
+          const isLoopOn =
+            typeof previewLoopOverrides[linkedSnap.id] === 'boolean'
+              ? previewLoopOverrides[linkedSnap.id]
+              : isSnapshotLoopEnabled(linkedSnap);
+
+          const handleToggleRolloverLoop = () => {
+            const nextLoop = !isLoopOn;
+            if (isReadOnly) {
+              setPreviewLoopOverrides((prev) => ({ ...prev, [linkedSnap.id]: nextLoop }));
+              return;
+            }
+            setPreviewLoopOverrides((prev) => {
+              if (!(linkedSnap.id in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[linkedSnap.id];
+              return copy;
+            });
+            const nextVideos = updateLayerVideoSnapshotLoop({
+              videos: node.videos,
+              layer: livePin.type,
+              videoKey,
+              snapshotId: linkedSnap.id,
+              loop: nextLoop,
+            });
+            onUpdateNode(node.id, { videos: nextVideos });
+          };
+
+          const cardWidth = typeof window !== 'undefined' ? Math.min(396, window.innerWidth - 24) : 380;
+          const estimatedHeight = 336;
+          const clampedLeft =
+            typeof window !== 'undefined'
+              ? Math.max(12, Math.min(hoveredPin.x - cardWidth / 2, window.innerWidth - cardWidth - 12))
+              : hoveredPin.x;
+          const preferTop = hoveredPin.y - estimatedHeight - 10;
+          const clampedTop =
+            typeof window !== 'undefined'
+              ? preferTop >= 12
+                ? preferTop
+                : Math.min(hoveredPin.pinBottomY + 10, Math.max(12, window.innerHeight - estimatedHeight - 12))
+              : hoveredPin.y;
+
+          const showSnapshotNote =
+            Boolean(linkedSnap.comment?.trim()) &&
+            linkedSnap.comment.trim() !== livePin.text.trim();
+
+          return (
+            <div
+              onMouseEnter={cancelHoverClose}
+              onMouseLeave={scheduleHoverClose}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: clampedLeft, top: clampedTop, width: cardWidth }}
+              className="fixed z-50 pointer-events-auto rounded-2xl overflow-hidden bg-[#ebe7de]/98 dark:bg-neutral-900/98 border border-[#c3beb1] dark:border-neutral-700 shadow-2xl backdrop-blur-md"
+            >
+              {/* Header */}
+              <div className="px-3 py-2 flex items-center justify-between gap-2 border-b border-[#d4cfc3] dark:border-neutral-800">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    style={{ backgroundColor: LAYER_COLORS[livePin.type] }}
+                    className="w-5 h-5 rounded-full text-white text-[10px] font-bold flex items-center justify-center shrink-0"
+                  >
+                    {livePin.num}
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-blue-600/15 text-blue-800 dark:bg-blue-600/25 dark:text-blue-300 border border-blue-600/30 dark:border-blue-500/35 shrink-0 tabular-nums">
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    <span>{formatSnapshotRange(linkedSnap)}</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-[#2b2924] dark:text-neutral-200 truncate">
+                    {pinVideoTitle}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleToggleRolloverLoop}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border transition-colors cursor-pointer shrink-0 ${
+                      isLoopOn
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-500/60'
+                        : 'bg-[#dcd7cc] hover:bg-[#d2ccbf] text-[#5c584e] border-[#c3beb1] dark:bg-neutral-800 dark:hover:bg-neutral-700 dark:text-neutral-400 dark:border-neutral-700'
+                    }`}
+                    title={isLoopOn ? t('videoPlayer.loopOn') : t('videoPlayer.loopOff')}
+                  >
+                    <Repeat className="w-2.5 h-2.5" />
+                    <span>{isLoopOn ? t('videoPlayer.loopOn') : t('videoPlayer.loopOff')}</span>
+                  </button>
+
+                  {onOpenVideoAtTimestamp && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenVideoAtTimestamp(livePin.type, videoKey, linkedSnap.time)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-blue-600 hover:bg-blue-500 text-white transition-colors cursor-pointer shrink-0"
+                      title={t('pinning.openFullVideo')}
+                    >
+                      <ExternalLink className="w-2.5 h-2.5" />
+                      <span>{t('pinning.openFullVideo')}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Embedded Looping YouTube Player for the linked timestamp/range */}
+              <div className="relative w-full aspect-video bg-black">
+                <VideoRangePreviewPlayer
+                  videoId={pinVideoId}
+                  title={pinVideoTitle}
+                  startTime={linkedSnap.time}
+                  endTime={linkedSnap.endTime ?? null}
+                  loopEnabled={isLoopOn}
+                  className="w-full h-full"
+                />
+              </div>
+
+              {/* Complementary comments footer */}
+              <div className="px-3 py-2 space-y-1.5 text-xs">
+                <p className="text-[#2b2924] dark:text-neutral-100 font-medium leading-snug line-clamp-2 break-words">
+                  {livePin.text}
+                </p>
+
+                {showSnapshotNote && (
+                  <p className="text-[11px] text-[#5c584e] dark:text-neutral-400 leading-snug line-clamp-2 break-words">
+                    <span className="font-semibold text-[#3a362e] dark:text-neutral-300">
+                      {t('pinning.videoMarkNote')}:{' '}
+                    </span>
+                    {linkedSnap.comment}
+                  </p>
+                )}
+
+                {!isReadOnly && (
+                  <div className="flex items-center justify-end pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => openExistingPinLinkPopover(livePin, hoveredPin.x, hoveredPin.y)}
+                      className="inline-flex items-center gap-1 text-[10px] font-medium text-[#5c584e] hover:text-blue-700 dark:text-neutral-400 dark:hover:text-blue-400 cursor-pointer"
+                    >
+                      <Link2 className="w-3 h-3" />
+                      <span>{t('pinning.editVideoLink')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            style={{ left: hoveredPin.x, top: hoveredPin.y }}
+            className="fixed z-50 pointer-events-none -translate-x-1/2 -translate-y-full mb-2 px-3 py-1.5 rounded-lg bg-[#ebe7de]/95 dark:bg-neutral-900/95 border border-[#c3beb1] dark:border-neutral-700/80 text-[#2b2924] dark:text-white text-xs font-medium max-w-xs shadow-2xl backdrop-blur-sm"
+          >
+            {livePin.text}
+          </div>
+        );
+      })()}
     </div>
   );
 };
