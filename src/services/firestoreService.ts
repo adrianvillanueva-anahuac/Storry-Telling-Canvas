@@ -186,25 +186,60 @@ export function subscribeProjectCanvas(
   let storedNodesMap: Record<string, WorkflowNode> = {};
   let labelsMap: Record<string, LabelItem> = {};
 
-  const emit = () => {
+  let unsubscribed = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let microtaskQueued = false;
+  const hydratedKeys = new Set<string>();
+
+  const flush = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    microtaskQueued = false;
+    if (unsubscribed) return;
+    // Pass current immutable references directly so unchanged subcollections preserve referential equality
     callback({
-      nodes: { ...nodesMap },
-      connections: [...connectionsList],
-      texts: { ...textsMap },
-      storedNodes: { ...storedNodesMap },
-      labels: { ...labelsMap },
+      nodes: nodesMap,
+      connections: connectionsList,
+      texts: textsMap,
+      storedNodes: storedNodesMap,
+      labels: labelsMap,
     });
+  };
+
+  const scheduleEmit = (key: string) => {
+    if (unsubscribed) return;
+    hydratedKeys.add(key);
+
+    if (hydratedKeys.size < 5) {
+      // Coalesce initial 5 subcollection snapshots into a single render pass
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flush, 24);
+      }
+      return;
+    }
+
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (!microtaskQueued) {
+      microtaskQueued = true;
+      queueMicrotask(flush);
+    }
   };
 
   // 1. Nodes
   const nodesUnsub = onSnapshot(
     collection(db, 'projects', projectId, 'nodes'),
     (snap) => {
-      nodesMap = {};
+      const nextNodes: Record<string, WorkflowNode> = {};
       snap.docs.forEach((d) => {
-        nodesMap[d.id] = { ...d.data(), id: d.id } as WorkflowNode;
+        nextNodes[d.id] = { ...d.data(), id: d.id } as WorkflowNode;
       });
-      emit();
+      nodesMap = nextNodes;
+      scheduleEmit('nodes');
     },
     (err) => handleFirestoreError(err, OperationType.LIST, `projects/${projectId}/nodes`)
   );
@@ -214,7 +249,7 @@ export function subscribeProjectCanvas(
     collection(db, 'projects', projectId, 'connections'),
     (snap) => {
       connectionsList = snap.docs.map((d) => ({ ...d.data(), id: d.id } as Connection));
-      emit();
+      scheduleEmit('connections');
     },
     (err) => handleFirestoreError(err, OperationType.LIST, `projects/${projectId}/connections`)
   );
@@ -223,11 +258,12 @@ export function subscribeProjectCanvas(
   const textsUnsub = onSnapshot(
     collection(db, 'projects', projectId, 'texts'),
     (snap) => {
-      textsMap = {};
+      const nextTexts: Record<string, TextElement> = {};
       snap.docs.forEach((d) => {
-        textsMap[d.id] = { ...d.data(), id: d.id } as TextElement;
+        nextTexts[d.id] = { ...d.data(), id: d.id } as TextElement;
       });
-      emit();
+      textsMap = nextTexts;
+      scheduleEmit('texts');
     },
     (err) => handleFirestoreError(err, OperationType.LIST, `projects/${projectId}/texts`)
   );
@@ -236,11 +272,12 @@ export function subscribeProjectCanvas(
   const storedUnsub = onSnapshot(
     collection(db, 'projects', projectId, 'storedNodes'),
     (snap) => {
-      storedNodesMap = {};
+      const nextStored: Record<string, WorkflowNode> = {};
       snap.docs.forEach((d) => {
-        storedNodesMap[d.id] = { ...d.data(), id: d.id } as WorkflowNode;
+        nextStored[d.id] = { ...d.data(), id: d.id } as WorkflowNode;
       });
-      emit();
+      storedNodesMap = nextStored;
+      scheduleEmit('storedNodes');
     },
     (err) => handleFirestoreError(err, OperationType.LIST, `projects/${projectId}/storedNodes`)
   );
@@ -249,16 +286,22 @@ export function subscribeProjectCanvas(
   const labelsUnsub = onSnapshot(
     collection(db, 'projects', projectId, 'labels'),
     (snap) => {
-      labelsMap = {};
+      const nextLabels: Record<string, LabelItem> = {};
       snap.docs.forEach((d) => {
-        labelsMap[d.id] = { ...d.data(), id: d.id } as LabelItem;
+        nextLabels[d.id] = { ...d.data(), id: d.id } as LabelItem;
       });
-      emit();
+      labelsMap = nextLabels;
+      scheduleEmit('labels');
     },
     (err) => handleFirestoreError(err, OperationType.LIST, `projects/${projectId}/labels`)
   );
 
   return () => {
+    unsubscribed = true;
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
     nodesUnsub();
     connsUnsub();
     textsUnsub();

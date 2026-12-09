@@ -3,9 +3,44 @@ import { doc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
 
 const FSMEDIA_PREFIX = 'fsmedia://';
+const MAX_MEDIA_CACHE_ENTRIES = 60;
+const MAX_MEDIA_CACHE_BYTES = 28 * 1024 * 1024; // ~28 MB cap
 
 const resolvedMediaMap = new Map<string, string>();
+let totalCachedBytes = 0;
 const inFlightMediaMap = new Map<string, Promise<string | null>>();
+
+function getCachedMedia(url: string): string | undefined {
+  const existing = resolvedMediaMap.get(url);
+  if (existing === undefined) return undefined;
+  // Refresh LRU recency
+  resolvedMediaMap.delete(url);
+  resolvedMediaMap.set(url, existing);
+  return existing;
+}
+
+function deleteCachedMedia(url: string): void {
+  const existing = resolvedMediaMap.get(url);
+  if (existing !== undefined) {
+    totalCachedBytes = Math.max(0, totalCachedBytes - existing.length);
+    resolvedMediaMap.delete(url);
+  }
+}
+
+function setCachedMedia(url: string, dataUrl: string): void {
+  deleteCachedMedia(url);
+  resolvedMediaMap.set(url, dataUrl);
+  totalCachedBytes += dataUrl.length;
+
+  while (
+    resolvedMediaMap.size > 1 &&
+    (resolvedMediaMap.size > MAX_MEDIA_CACHE_ENTRIES || totalCachedBytes > MAX_MEDIA_CACHE_BYTES)
+  ) {
+    const oldestKey = resolvedMediaMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    deleteCachedMedia(oldestKey);
+  }
+}
 
 export function isFirestoreMediaUrl(url?: string | null): url is string {
   return typeof url === 'string' && url.startsWith(FSMEDIA_PREFIX);
@@ -39,23 +74,23 @@ export function toFirestoreMediaUrl(projectId: string, mediaId: string): string 
 
 export function primeMediaCache(url: string, dataUrl: string): void {
   if (!url || !dataUrl) return;
-  resolvedMediaMap.set(url, dataUrl);
+  setCachedMedia(url, dataUrl);
 }
 
 export function evictMediaCache(urlOrPath?: string | null): void {
   if (!urlOrPath) return;
   const parsed = parseFirestoreMediaUrl(urlOrPath);
   if (parsed) {
-    resolvedMediaMap.delete(toFirestoreMediaUrl(parsed.projectId, parsed.mediaId));
+    deleteCachedMedia(toFirestoreMediaUrl(parsed.projectId, parsed.mediaId));
   }
-  resolvedMediaMap.delete(urlOrPath);
+  deleteCachedMedia(urlOrPath);
 }
 
 export async function resolveMediaUrl(url?: string | null): Promise<string | null> {
   if (!url) return null;
   if (!isFirestoreMediaUrl(url)) return url;
 
-  const cached = resolvedMediaMap.get(url);
+  const cached = getCachedMedia(url);
   if (cached) return cached;
 
   const existingInFlight = inFlightMediaMap.get(url);
@@ -72,7 +107,7 @@ export async function resolveMediaUrl(url?: string | null): Promise<string | nul
       }
       const data = snap.data() as { dataUrl?: unknown };
       if (typeof data?.dataUrl === 'string' && data.dataUrl.startsWith('data:image/')) {
-        resolvedMediaMap.set(url, data.dataUrl);
+        setCachedMedia(url, data.dataUrl);
         return data.dataUrl;
       }
       return null;
@@ -95,7 +130,7 @@ export function useResolvedMediaUrl(src?: string | null): {
 } {
   const normalized = src || '';
   const needsAsyncResolve = isFirestoreMediaUrl(normalized);
-  const syncCached = needsAsyncResolve ? resolvedMediaMap.get(normalized) : undefined;
+  const syncCached = needsAsyncResolve ? getCachedMedia(normalized) : undefined;
 
   const [asyncState, setAsyncState] = useState<{
     source: string;
@@ -118,7 +153,7 @@ export function useResolvedMediaUrl(src?: string | null): {
       return;
     }
 
-    const immediate = resolvedMediaMap.get(normalized);
+    const immediate = getCachedMedia(normalized);
     if (immediate) {
       setAsyncState({ source: normalized, resolved: immediate, missing: false });
       return;

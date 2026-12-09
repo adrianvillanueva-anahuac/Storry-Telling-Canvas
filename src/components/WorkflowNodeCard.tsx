@@ -31,7 +31,7 @@ interface WorkflowNodeCardProps {
   onImagePaste: (nodeId: string, file: File) => void;
 }
 
-export const WorkflowNodeCard: React.FC<WorkflowNodeCardProps> = ({
+const WorkflowNodeCardInner: React.FC<WorkflowNodeCardProps> = ({
   node,
   label,
   isReadOnly,
@@ -387,3 +387,33 @@ export const WorkflowNodeCard: React.FC<WorkflowNodeCardProps> = ({
     </div>
   );
 };
+
+export const WorkflowNodeCard = React.memo(WorkflowNodeCardInner, (prev, next) => {
+  if (
+    prev.node !== next.node ||
+    prev.label !== next.label ||
+    prev.isReadOnly !== next.isReadOnly ||
+    prev.isHoveringContainer !== next.isHoveringContainer ||
+    prev.isHighlighted !== next.isHighlighted ||
+    prev.isSelected !== next.isSelected ||
+    prev.isHiddenByFilter !== next.isHiddenByFilter ||
+    prev.searchMatchState !== next.searchMatchState ||
+    prev.isConnectionDragging !== next.isConnectionDragging ||
+    prev.activeSourcePort !== next.activeSourcePort ||
+    prev.onStartPortDrag !== next.onStartPortDrag ||
+    prev.onOpenDashboard !== next.onOpenDashboard ||
+    prev.onOpenLabelPicker !== next.onOpenLabelPicker ||
+    prev.onDeleteRequest !== next.onDeleteRequest ||
+    prev.onUnlinkContainer !== next.onUnlinkContainer ||
+    prev.onUpdateTitle !== next.onUpdateTitle ||
+    prev.onImagePaste !== next.onImagePaste
+  ) {
+    return false;
+  }
+  const pa = prev.approachedPort;
+  const na = next.approachedPort;
+  if (pa === na) return true;
+  if (!pa || !na) return false;
+  return pa.port === na.port && pa.proximity === na.proximity && pa.isReady === na.isReady;
+});
+

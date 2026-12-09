@@ -10,7 +10,7 @@ interface VideoRangePreviewPlayerProps {
   className?: string;
 }
 
-export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = ({
+export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = React.memo(({
   videoId,
   title,
   startTime,
@@ -32,12 +32,15 @@ export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = (
   const startRef = useRef(safeStart);
   const endRef = useRef<number | null>(safeEnd);
   const loopRef = useRef(loopEnabled);
+  const isPlayingRef = useRef(false);
+  const syncMonitorRef = useRef<(() => void) | null>(null);
   const prevRangeKeyRef = useRef(`${videoId}|${safeStart}|${safeEnd ?? ''}`);
 
   useEffect(() => {
     startRef.current = safeStart;
     endRef.current = safeEnd;
     loopRef.current = loopEnabled;
+    syncMonitorRef.current?.();
   }, [safeStart, safeEnd, loopEnabled]);
 
   // If the same videoId stays mounted but start/end changes, seek smoothly without remounting
@@ -67,39 +70,70 @@ export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = (
     let player: any = null;
     let attempts = 0;
 
-    const startLoopMonitor = () => {
-      if (loopInterval !== null) window.clearInterval(loopInterval);
+    const stopLoopMonitor = () => {
+      if (loopInterval !== null) {
+        window.clearInterval(loopInterval);
+        loopInterval = null;
+      }
+    };
+
+    const syncLoopMonitor = () => {
+      if (isCancelled) {
+        stopLoopMonitor();
+        return;
+      }
+      const needsInterval =
+        isPlayingRef.current &&
+        loopRef.current &&
+        endRef.current !== null &&
+        endRef.current > startRef.current + 0.1 &&
+        !document.hidden &&
+        Boolean(playerRef.current);
+
+      if (!needsInterval) {
+        stopLoopMonitor();
+        return;
+      }
+
+      if (loopInterval !== null) return;
       loopInterval = window.setInterval(() => {
-        if (isCancelled || !playerRef.current) return;
+        if (isCancelled || !playerRef.current || document.hidden) {
+          stopLoopMonitor();
+          return;
+        }
         const p = playerRef.current;
         if (typeof p.getCurrentTime !== 'function' || typeof p.getPlayerState !== 'function') {
           return;
         }
         try {
           const state = p.getPlayerState();
-          const current = p.getCurrentTime();
+          if (state !== 1) {
+            isPlayingRef.current = false;
+            stopLoopMonitor();
+            return;
+          }
           const rangeStart = startRef.current;
           const rangeEnd = endRef.current;
-          const shouldLoop = loopRef.current;
-
-          if (!shouldLoop) return;
-
-          if (rangeEnd !== null && rangeEnd > rangeStart + 0.1) {
-            if (state === 1 && current >= rangeEnd - 0.08) {
-              p.seekTo(rangeStart, true);
-            } else if (state === 0) {
-              p.seekTo(rangeStart, true);
-              if (typeof p.playVideo === 'function') p.playVideo();
-            }
-          } else if (state === 0) {
+          if (!loopRef.current || rangeEnd === null || rangeEnd <= rangeStart + 0.1) {
+            stopLoopMonitor();
+            return;
+          }
+          const current = p.getCurrentTime();
+          if (current >= rangeEnd - 0.08) {
             p.seekTo(rangeStart, true);
-            if (typeof p.playVideo === 'function') p.playVideo();
           }
         } catch {
           // Ignore transient YT player reads
         }
       }, 120);
     };
+
+    syncMonitorRef.current = syncLoopMonitor;
+
+    const handleVisibilityChange = () => {
+      syncLoopMonitor();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     const initPlayer = () => {
       if (isCancelled) return;
@@ -146,16 +180,18 @@ export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = (
               if (autoplay && target && typeof target.playVideo === 'function') {
                 target.playVideo();
               }
-              startLoopMonitor();
+              syncLoopMonitor();
             },
             onStateChange: (event: any) => {
               if (isCancelled) return;
+              isPlayingRef.current = event.data === 1;
               if (event.data === 0 && loopRef.current && event?.target?.seekTo) {
                 event.target.seekTo(startRef.current, true);
                 if (typeof event.target.playVideo === 'function') {
                   event.target.playVideo();
                 }
               }
+              syncLoopMonitor();
             },
           },
         });
@@ -175,8 +211,11 @@ export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = (
 
     return () => {
       isCancelled = true;
+      isPlayingRef.current = false;
+      syncMonitorRef.current = null;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (loopInterval !== null) window.clearInterval(loopInterval);
+      stopLoopMonitor();
       if (playerRef.current && typeof playerRef.current.destroy === 'function') {
         try {
           playerRef.current.destroy();
@@ -205,4 +244,6 @@ export const VideoRangePreviewPlayer: React.FC<VideoRangePreviewPlayerProps> = (
   }
 
   return <div ref={hostRef} className={className} />;
-};
+});
+
+VideoRangePreviewPlayer.displayName = 'VideoRangePreviewPlayer';

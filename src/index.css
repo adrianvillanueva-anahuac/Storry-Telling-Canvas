@@ -222,4 +222,14 @@ h1, h2, h3, h4, h5, h6, .font-display {
   }
 }
 
+[data-canvas-paused='true'] .connection-flow-pulse-forward,
+[data-canvas-paused='true'] .connection-flow-pulse-backward,
+[data-canvas-paused='true'] .connection-flow-dashed-forward,
+[data-canvas-paused='true'] .connection-flow-dashed-backward,
+[data-canvas-paused='true'] .connection-flow-dotted-forward,
+[data-canvas-paused='true'] .connection-flow-dotted-backward {
+  animation-play-state: paused !important;
+}
+
+
 

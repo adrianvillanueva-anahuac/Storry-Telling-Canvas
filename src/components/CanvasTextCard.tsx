@@ -57,7 +57,7 @@ const HANDLE_DEFINITIONS: {
   { dir: 'w', left: '0%', top: '50%', cursor: 'cursor-ew-resize', isCorner: false },
 ];
 
-export const CanvasTextCard: React.FC<CanvasTextCardProps> = ({
+export const CanvasTextCard: React.FC<CanvasTextCardProps> = React.memo(({
   element,
   label,
   isReadOnly,
@@ -179,19 +179,15 @@ export const CanvasTextCard: React.FC<CanvasTextCardProps> = ({
     };
     let hasDragged = false;
     let isFinished = false;
+    let pendingRafId: number | null = null;
 
-    const getLiveZoom = () => {
-      if (!cardRef.current) return 1;
-      const parsed = parseFloat(
-        getComputedStyle(cardRef.current).getPropertyValue('--canvas-zoom')
-      );
-      return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-    };
+    // Cache live canvas zoom once on pointerdown instead of calling getComputedStyle every move
+    const parsedZoom = parseFloat(getComputedStyle(cardEl).getPropertyValue('--canvas-zoom'));
+    const cachedZoom = Number.isFinite(parsedZoom) && parsedZoom > 0 ? parsedZoom : 1;
 
     const updateStateFromPointer = (clientX: number, clientY: number) => {
-      const zoom = getLiveZoom();
-      const dx = (clientX - startClientX) / zoom;
-      const dy = (clientY - startClientY) / zoom;
+      const dx = (clientX - startClientX) / cachedZoom;
+      const dy = (clientY - startClientY) / cachedZoom;
 
       if (!hasDragged && Math.hypot(dx, dy) < 1) return false;
       hasDragged = true;
@@ -244,7 +240,14 @@ export const CanvasTextCard: React.FC<CanvasTextCardProps> = ({
         return;
       }
       if (updateStateFromPointer(moveEvent.clientX, moveEvent.clientY)) {
-        setLiveResize(latestState);
+        if (pendingRafId === null) {
+          pendingRafId = requestAnimationFrame(() => {
+            pendingRafId = null;
+            if (!isFinished) {
+              setLiveResize(latestState);
+            }
+          });
+        }
       }
     };
 
@@ -282,6 +285,10 @@ export const CanvasTextCard: React.FC<CanvasTextCardProps> = ({
     };
 
     const cleanup = () => {
+      if (pendingRafId !== null) {
+        cancelAnimationFrame(pendingRafId);
+        pendingRafId = null;
+      }
       window.removeEventListener('pointermove', handlePointerMove, true);
       window.removeEventListener('pointerup', finishResize, true);
       window.removeEventListener('pointercancel', finishResize, true);
@@ -944,5 +951,6 @@ export const CanvasTextCard: React.FC<CanvasTextCardProps> = ({
       </div>
     </div>
   );
-};
+});
+
 

@@ -33,10 +33,11 @@ import {
   X,
 } from 'lucide-react';
 import { useLanguage } from '../../hooks/useLanguage';
+import { resolveMediaUrl } from '../../services/mediaCache';
 
 const CANVAS_W = 1920;
 const CANVAS_H = 1080;
-const MAX_SKETCH_HISTORY = 20;
+const MAX_SKETCH_HISTORY = 12;
 
 type SketchTool =
   | 'pencil'
@@ -187,6 +188,10 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
   const currentPointRef = useRef<{ x: number; y: number } | null>(null);
   const preStrokeSnapshotRef = useRef<ImageData | null>(null);
   const cursorCanvasPosRef = useRef<{ x: number; y: number } | null>(null);
+  const cachedDisplayRectRef = useRef<DOMRect | null>(null);
+  const compositeRafRef = useRef<number | null>(null);
+  const reticleRafRef = useRef<number | null>(null);
+  const pendingReticlePtRef = useRef<{ x: number; y: number } | null>(null);
 
   const getOrCreateLayerCanvas = useCallback((layerId: string): HTMLCanvasElement => {
     let c = layerCanvasMapRef.current[layerId];
@@ -203,6 +208,33 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
   useEffect(() => {
     layers.forEach((l) => getOrCreateLayerCanvas(l.id));
   }, [layers, getOrCreateLayerCanvas]);
+
+  // Invalidate cached canvas display rect whenever viewport zoom/pan changes
+  useEffect(() => {
+    cachedDisplayRectRef.current = null;
+  }, [zoom, pan]);
+
+  // Release uncompressed 1920x1080 ImageData history and offscreen canvases immediately on unmount
+  useEffect(() => {
+    return () => {
+      if (compositeRafRef.current !== null) {
+        cancelAnimationFrame(compositeRafRef.current);
+        compositeRafRef.current = null;
+      }
+      if (reticleRafRef.current !== null) {
+        cancelAnimationFrame(reticleRafRef.current);
+        reticleRafRef.current = null;
+      }
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      preStrokeSnapshotRef.current = null;
+      Object.values(layerCanvasMapRef.current).forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+      });
+      layerCanvasMapRef.current = {};
+    };
+  }, []);
 
   // Enter browser fullscreen on mount if supported & allowed
   useEffect(() => {
@@ -265,6 +297,10 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
 
   // Composite all visible layers + background onto display canvas
   const renderComposite = useCallback(() => {
+    if (compositeRafRef.current !== null) {
+      cancelAnimationFrame(compositeRafRef.current);
+      compositeRafRef.current = null;
+    }
     const disp = displayCanvasRef.current;
     if (!disp) return;
     const ctx = disp.getContext('2d');
@@ -287,6 +323,14 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
       ctx.restore();
     }
   }, [layers, paperColor]);
+
+  const scheduleCompositeRender = useCallback(() => {
+    if (compositeRafRef.current !== null) return;
+    compositeRafRef.current = requestAnimationFrame(() => {
+      compositeRafRef.current = null;
+      renderComposite();
+    });
+  }, [renderComposite]);
 
   useEffect(() => {
     renderComposite();
@@ -376,11 +420,12 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
     [symmetry]
   );
 
-  // Convert pointer screen coords to exact 1920x1080 canvas coords
+  // Convert pointer screen coords to exact 1920x1080 canvas coords using cached rect when valid
   const clientToCanvasPoint = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
     const disp = displayCanvasRef.current;
     if (!disp) return { x: 0, y: 0 };
-    const rect = disp.getBoundingClientRect();
+    const rect = cachedDisplayRectRef.current ?? (cachedDisplayRectRef.current = disp.getBoundingClientRect());
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
     const x = ((clientX - rect.left) / rect.width) * CANVAS_W;
     const y = ((clientY - rect.top) / rect.height) * CANVAS_H;
     return { x, y };
@@ -802,6 +847,10 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
 
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
+    // Refresh display rect once at stroke start to avoid per-move layout thrashing
+    if (displayCanvasRef.current) {
+      cachedDisplayRectRef.current = displayCanvasRef.current.getBoundingClientRect();
+    }
     const pt = clientToCanvasPoint(e.clientX, e.clientY);
 
     if (e.altKey || activeTool === 'eyedropper') {
@@ -848,7 +897,7 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
     } else {
       strokePointsRef.current = [pt];
       drawFreehandSegment(lctx, pt, pt, activeTool);
-      renderComposite();
+      scheduleCompositeRender();
     }
   };
 
@@ -869,7 +918,13 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
 
     if (!isDrawingRef.current) {
       if (e.pointerType !== 'touch') {
-        drawCursorReticle(pt);
+        pendingReticlePtRef.current = pt;
+        if (reticleRafRef.current === null) {
+          reticleRafRef.current = requestAnimationFrame(() => {
+            reticleRafRef.current = null;
+            drawCursorReticle(pendingReticlePtRef.current);
+          });
+        }
       } else {
         drawCursorReticle(null);
       }
@@ -902,7 +957,7 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
     pts.push(pt);
 
     drawFreehandSegment(lctx, prevPt, pt, activeTool);
-    renderComposite();
+    scheduleCompositeRender();
   };
 
   const finishDrawingStroke = useCallback(
@@ -1184,15 +1239,25 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
     if (!existingImageUrl || isImportingImage) return;
     setIsImportingImage(true);
     setSaveError(null);
+    let objUrl: string | null = null;
     try {
-      const res = await fetch(existingImageUrl);
-      const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
+      const resolvedUrl = await resolveMediaUrl(existingImageUrl);
+      if (!resolvedUrl) {
+        throw new Error(t('sketch.errLoadImage'));
+      }
+      let imgSrc = resolvedUrl;
+      if (!resolvedUrl.startsWith('data:')) {
+        const res = await fetch(resolvedUrl);
+        if (!res.ok) throw new Error(t('sketch.errLoadImage'));
+        const blob = await res.blob();
+        objUrl = URL.createObjectURL(blob);
+        imgSrc = objUrl;
+      }
       const img = new Image();
       await new Promise<void>((resolve, reject) => {
         img.onload = () => resolve();
         img.onerror = () => reject(new Error(t('sketch.errDecode')));
-        img.src = objUrl;
+        img.src = imgSrc;
       });
       const lc = getOrCreateLayerCanvas(activeLayerId);
       const lctx = lc.getContext('2d', { willReadFrequently: true });
@@ -1206,10 +1271,12 @@ export const SketchStudioModal: React.FC<SketchStudioModalProps> = ({
         lctx.drawImage(img, dx, dy, drawW, drawH);
         renderComposite();
       }
-      URL.revokeObjectURL(objUrl);
     } catch {
       setSaveError(t('sketch.errLoadImage'));
     } finally {
+      if (objUrl) {
+        URL.revokeObjectURL(objUrl);
+      }
       setIsImportingImage(false);
     }
   };

@@ -284,6 +284,13 @@ export const NodeDashboardModal: React.FC<NodeDashboardModalProps> = ({
   const mapFileInputRef = useRef<HTMLInputElement>(null);
 
   const handleSaveTextChanges = () => {
+    if (
+      enfoqueText === (node.enfoque || '') &&
+      accionText === (node.accion || '') &&
+      descripcionText === (node.descripcion || '')
+    ) {
+      return;
+    }
     onUpdateNode(node.id, {
       enfoque: enfoqueText,
       accion: accionText,

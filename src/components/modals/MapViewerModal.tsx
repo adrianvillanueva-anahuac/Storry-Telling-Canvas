@@ -4,6 +4,7 @@ import { getFigureBBox } from './PinningModal';
 import { X, Map as MapIcon } from 'lucide-react';
 import { DrawingToolsBar } from './DrawingToolsBar';
 import { ResolvedImg } from '../ResolvedImg';
+import { resolveMediaUrl } from '../../services/mediaCache';
 import { useLanguage } from '../../hooks/useLanguage';
 import {
   DrawingToolType,
@@ -97,12 +98,29 @@ export const MapViewerModal: React.FC<MapViewerModalProps> = ({
   const initialAngleRef = useRef<number>(0);
   const suppressPinClickRef = useRef<boolean>(false);
 
-  // Preload image dimensions immediately so viewBox is stable from frame 0
+  const pinDragRectRef = useRef<DOMRect | null>(null);
+  const pointerMoveRafRef = useRef<number | null>(null);
+  const pendingFreehandPtsRef = useRef<SvgPoint[]>([]);
+  const pendingPointerPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
   useEffect(() => {
-    if (node.mapImage) {
+    return () => {
+      if (pointerMoveRafRef.current !== null) {
+        cancelAnimationFrame(pointerMoveRafRef.current);
+        pointerMoveRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Preload image dimensions immediately so viewBox is stable from frame 0 (resolving fsmedia:// safely)
+  useEffect(() => {
+    if (!node.mapImage) return;
+    let cancelled = false;
+    resolveMediaUrl(node.mapImage).then((resolved) => {
+      if (cancelled || !resolved) return;
       const img = new Image();
-      img.src = node.mapImage;
       const onDims = () => {
+        if (cancelled) return;
         if (img.naturalWidth && img.naturalHeight) {
           setImageDims({ width: img.naturalWidth, height: img.naturalHeight });
           if (node.mapImageWidth !== img.naturalWidth || node.mapImageHeight !== img.naturalHeight) {
@@ -113,12 +131,15 @@ export const MapViewerModal: React.FC<MapViewerModalProps> = ({
           }
         }
       };
+      img.onload = onDims;
+      img.src = resolved;
       if (img.complete && img.naturalWidth) {
         onDims();
-      } else {
-        img.onload = onDims;
       }
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [node.mapImage, node.id]);
 
   useEffect(() => {
@@ -388,15 +409,24 @@ export const MapViewerModal: React.FC<MapViewerModalProps> = ({
     }
   };
 
-  const handlePointerMoveSVG = (e: React.PointerEvent) => {
+  const flushPointerMoveSVG = () => {
+    pointerMoveRafRef.current = null;
+
     if (isDrawingPath && (activeTool === 'pencil' || activeTool === 'highlighter')) {
-      const pt = getSVGPoint(e.clientX, e.clientY);
-      setCurrentPathPoints((prev) => [...prev, pt]);
+      const queued = pendingFreehandPtsRef.current;
+      if (queued.length > 0) {
+        pendingFreehandPtsRef.current = [];
+        setCurrentPathPoints((prev) => [...prev, ...queued]);
+      }
       return;
     }
 
+    const pos = pendingPointerPosRef.current;
+    pendingPointerPosRef.current = null;
+    if (!pos) return;
+
     if (isDrawingPath && isDragShapeTool(activeTool)) {
-      const pt = getSVGPoint(e.clientX, e.clientY);
+      const pt = getSVGPoint(pos.clientX, pos.clientY);
       setDragCurrentPoint(pt);
       return;
     }
@@ -406,7 +436,7 @@ export const MapViewerModal: React.FC<MapViewerModalProps> = ({
       const activeFig = drawings.find((d) => d.id === activeFigureId);
       if (!activeFig) return;
 
-      const pt = getSVGPoint(e.clientX, e.clientY);
+      const pt = getSVGPoint(pos.clientX, pos.clientY);
       const init = initialTransformRef.current;
       const bbox = getFigureBBox(activeFig);
       const originX = activeFig.type === 'figure' ? 0 : bbox.cx;
@@ -489,20 +519,54 @@ export const MapViewerModal: React.FC<MapViewerModalProps> = ({
 
     if (draggingPinId && imageWrapperRef.current) {
       suppressPinClickRef.current = true;
-      const rect = imageWrapperRef.current.getBoundingClientRect();
-      const pctX = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-      const pctY = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+      const rect = pinDragRectRef.current ?? (pinDragRectRef.current = imageWrapperRef.current.getBoundingClientRect());
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const pctX = Math.max(0, Math.min(100, ((pos.clientX - rect.left) / rect.width) * 100));
+      const pctY = Math.max(0, Math.min(100, ((pos.clientY - rect.top) / rect.height) * 100));
 
       setPins((prev) => prev.map((p) => (p.id === draggingPinId ? { ...p, x: pctX, y: pctY } : p)));
     }
   };
 
+  const handlePointerMoveSVG = (e: React.PointerEvent) => {
+    if (isDrawingPath && (activeTool === 'pencil' || activeTool === 'highlighter')) {
+      const pt = getSVGPoint(e.clientX, e.clientY);
+      pendingFreehandPtsRef.current.push(pt);
+      if (pointerMoveRafRef.current === null) {
+        pointerMoveRafRef.current = requestAnimationFrame(flushPointerMoveSVG);
+      }
+      return;
+    }
+
+    if (
+      (isDrawingPath && isDragShapeTool(activeTool)) ||
+      (manipAction && activeFigureId && startManipCoords && initialTransformRef.current) ||
+      (draggingPinId && imageWrapperRef.current)
+    ) {
+      pendingPointerPosRef.current = { clientX: e.clientX, clientY: e.clientY };
+      if (pointerMoveRafRef.current === null) {
+        pointerMoveRafRef.current = requestAnimationFrame(flushPointerMoveSVG);
+      }
+    }
+  };
+
   const handlePointerUpSVG = () => {
+    pinDragRectRef.current = null;
+    if (pointerMoveRafRef.current !== null) {
+      cancelAnimationFrame(pointerMoveRafRef.current);
+      pointerMoveRafRef.current = null;
+    }
+    const extraFreehandPts = pendingFreehandPtsRef.current;
+    pendingFreehandPtsRef.current = [];
+    pendingPointerPosRef.current = null;
+
     if (isDrawingPath) {
       setIsDrawingPath(false);
+      const finalPathPoints =
+        extraFreehandPts.length > 0 ? [...currentPathPoints, ...extraFreehandPts] : currentPathPoints;
 
-      if ((activeTool === 'pencil' || activeTool === 'highlighter') && currentPathPoints.length > 0) {
-        const d = buildFreehandPath(currentPathPoints);
+      if ((activeTool === 'pencil' || activeTool === 'highlighter') && finalPathPoints.length > 0) {
+        const d = buildFreehandPath(finalPathPoints);
         const isHighlighter = activeTool === 'highlighter';
         const effectiveWidth = isHighlighter
           ? Math.round(Math.max(14, pencilThickness * 2.8) * svgUnit)

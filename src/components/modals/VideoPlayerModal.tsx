@@ -117,10 +117,36 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const activeSnapshotIdRef = useRef<string | null>(activeSnapshotId);
   const localLoopOverridesRef = useRef<Record<string, boolean>>(localLoopOverrides);
   const dragModeRef = useRef<'start' | 'end' | 'move' | null>(dragMode);
+  const onUpdateSnapshotsRef = useRef(onUpdateSnapshots);
+  onUpdateSnapshotsRef.current = onUpdateSnapshots;
+  const commentSaveTimerRef = useRef<number | null>(null);
+  const hasPendingCommentSaveRef = useRef(false);
+  const lastReportedTimeRef = useRef<number>(
+    typeof initialSeekTime === 'number' && Number.isFinite(initialSeekTime) && initialSeekTime > 0
+      ? initialSeekTime
+      : 0
+  );
 
   const containerId = 'yt-player-embed';
   const accent = LAYER_ACCENT[columnName];
   const currentVideoKey = getVideoRefKey(videoRef);
+
+  const flushPendingCommentSave = () => {
+    if (commentSaveTimerRef.current !== null) {
+      window.clearTimeout(commentSaveTimerRef.current);
+      commentSaveTimerRef.current = null;
+    }
+    if (hasPendingCommentSaveRef.current) {
+      hasPendingCommentSaveRef.current = false;
+      onUpdateSnapshotsRef.current(snapshotsRef.current);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      flushPendingCommentSave();
+    };
+  }, []);
 
   useEffect(() => {
     snapshotsRef.current = snapshots;
@@ -139,7 +165,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   }, [dragMode]);
 
   useEffect(() => {
-    if (!dragMode) {
+    if (!dragMode && !hasPendingCommentSaveRef.current) {
       setSnapshots(videoRef.snapshots || []);
     }
   }, [videoRef.snapshots, dragMode]);
@@ -156,25 +182,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     let retryTimer: number | null = null;
     let pollTimer: number | null = null;
     let isCancelled = false;
+    let isPlaying = false;
 
-    const startPolling = () => {
-      if (pollTimer !== null) window.clearInterval(pollTimer);
-      pollTimer = window.setInterval(() => {
-        if (isCancelled || !playerRef.current) return;
-        const p = playerRef.current;
-        try {
-          if (typeof p.getDuration === 'function') {
-            const d = p.getDuration();
-            if (Number.isFinite(d) && d > 0) {
-              setDuration((prev) => (Math.abs(prev - d) > 0.2 ? d : prev));
-            }
+    const samplePlayerTime = (p: any, checkLoop: boolean) => {
+      if (!p) return;
+      try {
+        if (typeof p.getDuration === 'function') {
+          const d = p.getDuration();
+          if (Number.isFinite(d) && d > 0) {
+            setDuration((prev) => (Math.abs(prev - d) > 0.2 ? d : prev));
           }
-          if (typeof p.getCurrentTime === 'function') {
-            const ct = p.getCurrentTime();
-            if (Number.isFinite(ct) && ct >= 0) {
+        }
+        if (typeof p.getCurrentTime === 'function') {
+          const ct = p.getCurrentTime();
+          if (Number.isFinite(ct) && ct >= 0) {
+            if (Math.abs(ct - lastReportedTimeRef.current) >= 0.1) {
+              lastReportedTimeRef.current = ct;
               setCurrentTime(ct);
+            }
 
-              // Enforce live loop for the active mark when playing & not dragging slider
+            // Enforce live loop for the active mark when playing & not dragging slider
+            if (checkLoop) {
               const activeId = activeSnapshotIdRef.current;
               if (activeId && !dragModeRef.current) {
                 const activeSnap = snapshotsRef.current.find((s) => s.id === activeId);
@@ -182,10 +210,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   const override = localLoopOverridesRef.current[activeSnap.id];
                   const loopOn =
                     typeof override === 'boolean' ? override : isSnapshotLoopEnabled(activeSnap);
-                  const state = typeof p.getPlayerState === 'function' ? p.getPlayerState() : -1;
-
                   if (loopOn && hasSnapshotRange(activeSnap) && typeof activeSnap.endTime === 'number') {
-                    if (state === 1 && ct >= activeSnap.endTime - 0.08) {
+                    if (ct >= activeSnap.endTime - 0.08) {
                       p.seekTo(activeSnap.time, true);
                     }
                   }
@@ -193,11 +219,50 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               }
             }
           }
+        }
+      } catch {
+        // Ignore transient YT API errors
+      }
+    };
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const syncPolling = () => {
+      if (isCancelled || !isPlaying || document.hidden || !playerRef.current) {
+        stopPolling();
+        return;
+      }
+      if (pollTimer !== null) return;
+      pollTimer = window.setInterval(() => {
+        if (isCancelled || !playerRef.current || document.hidden) {
+          stopPolling();
+          return;
+        }
+        const p = playerRef.current;
+        try {
+          const state = typeof p.getPlayerState === 'function' ? p.getPlayerState() : -1;
+          if (state !== 1) {
+            isPlaying = false;
+            stopPolling();
+            samplePlayerTime(p, false);
+            return;
+          }
+          samplePlayerTime(p, true);
         } catch {
           // Ignore transient YT API errors
         }
       }, 120);
     };
+
+    const handleVisibilityChange = () => {
+      syncPolling();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     const initPlayer = () => {
       if (isCancelled) return;
@@ -233,16 +298,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               ) {
                 event.target.seekTo(initialSeekTime, true);
               }
-              startPolling();
+              samplePlayerTime(event?.target, false);
+              if (typeof event?.target?.getPlayerState === 'function' && event.target.getPlayerState() === 1) {
+                isPlaying = true;
+                syncPolling();
+              }
             },
             onStateChange: (event: any) => {
               if (isCancelled) return;
+              isPlaying = event.data === 1;
               // 2: PAUSED, 0: ENDED
               if (event.data === 2 || event.data === 0) {
                 setIsPausedOrEnded(true);
+                samplePlayerTime(event?.target, false);
               } else {
                 setIsPausedOrEnded(false);
               }
+              syncPolling();
               // Handle loop restart on ENDED
               if (event.data === 0 && activeSnapshotIdRef.current) {
                 const activeSnap = snapshotsRef.current.find(
@@ -273,8 +345,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     return () => {
       isCancelled = true;
+      isPlaying = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (pollTimer !== null) window.clearInterval(pollTimer);
+      stopPolling();
       if (player && player.destroy) {
         try {
           player.destroy();
@@ -417,9 +491,20 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleCommentChange = (id: string, comment: string) => {
     if (isReadOnly) return;
-    const next = snapshots.map((s) => (s.id === id ? { ...s, comment } : s));
+    const next = snapshotsRef.current.map((s) => (s.id === id ? { ...s, comment } : s));
+    snapshotsRef.current = next;
     setSnapshots(next);
-    onUpdateSnapshots(next);
+    hasPendingCommentSaveRef.current = true;
+    if (commentSaveTimerRef.current !== null) {
+      window.clearTimeout(commentSaveTimerRef.current);
+    }
+    commentSaveTimerRef.current = window.setTimeout(() => {
+      commentSaveTimerRef.current = null;
+      if (hasPendingCommentSaveRef.current) {
+        hasPendingCommentSaveRef.current = false;
+        onUpdateSnapshotsRef.current(snapshotsRef.current);
+      }
+    }, 500);
   };
 
   const handleSelectLinkedPin = (snapshotId: string, nextPinId: string) => {
@@ -923,6 +1008,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         value={snap.comment}
                         disabled={isReadOnly}
                         onChange={(e) => handleCommentChange(snap.id, e.target.value)}
+                        onBlur={flushPendingCommentSave}
                         rows={2}
                         placeholder={t('videoPlayer.commentPlaceholder')}
                         className="w-full bg-[#e0dbd0] dark:bg-neutral-950 border border-[#c3beb1] dark:border-neutral-800 rounded-lg p-1.5 text-[#2b2924] dark:text-neutral-300 text-[11px] outline-none focus:border-blue-500 resize-none placeholder:text-[#757065] dark:placeholder:text-neutral-600 disabled:opacity-65"

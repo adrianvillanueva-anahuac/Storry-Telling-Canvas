@@ -8,6 +8,7 @@ interface ReactiveDotGridProps {
   zoomTrigger: number;
   onRegisterRender?: (fn: (() => void) | null) => void;
   styleSettings: CanvasStyleSettings;
+  paused?: boolean;
 }
 
 interface DotWakeState {
@@ -16,15 +17,6 @@ interface DotWakeState {
   oy: number;
   tx: number;
   ty: number;
-}
-
-interface AuroraTrailNode {
-  worldX: number;
-  worldY: number;
-  strength: number;
-  angle: number;
-  stretch: number;
-  radiusMul: number;
 }
 
 interface ThemeSprites {
@@ -36,7 +28,6 @@ const BASE_CURSOR_RADIUS_PX = 240; // Proportional cursor field radius
 const BASE_EXTRA_RADIUS = 0.95; // Subtle dot growth at working zoom
 const DECAY_EPSILON = 0.0025;
 const OFFSET_EPSILON = 0.035;
-const MAX_AURORA_NODES = 24;
 
 // Starry sky transition window: 48% down to 28% zoom
 const STARFIELD_START_ZOOM = 0.48;
@@ -152,17 +143,27 @@ function getStarVisibility(survivalHash: number, starBlend: number): number {
   return Math.max(0, 1 - starBlend * fadeRate);
 }
 
-export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
+export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = React.memo(({
   viewportRef,
   panRef,
   zoomRef,
   zoomTrigger,
   onRegisterRender,
   styleSettings,
+  paused = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const styleRef = useRef<CanvasStyleSettings>(styleSettings);
+  const pausedRef = useRef<boolean>(paused);
   const spriteCacheRef = useRef<{ key: string; sprites: ThemeSprites } | null>(null);
+  const colorCacheRef = useRef<{ key: string; farRgb: RgbTuple; nearRgb: RgbTuple } | null>(null);
+  const viewportMetricsRef = useRef<{ width: number; height: number; left: number; top: number; dpr: number }>({
+    width: 1,
+    height: 1,
+    left: 0,
+    top: 0,
+    dpr: 1,
+  });
 
   const targetPointerRef = useRef<{ x: number; y: number } | null>(null);
   const smoothPointerRef = useRef<{ x: number; y: number } | null>(null);
@@ -173,19 +174,28 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
   const reducedMotionRef = useRef(false);
 
   const wakeStatesRef = useRef<Map<number, DotWakeState>>(new Map());
-  const auroraNodesRef = useRef<AuroraTrailNode[]>([]);
-  const lastAuroraScreenRef = useRef<{ x: number; y: number } | null>(null);
 
   const rafIdRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number>(0);
   const scheduleRenderRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    pausedRef.current = paused;
+    if (paused) {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      lastFrameTimeRef.current = 0;
+    } else {
+      scheduleRenderRef.current?.();
+    }
+  }, [paused]);
+
+  useEffect(() => {
     styleRef.current = styleSettings;
     if (!styleSettings.reactiveEnabled || styleSettings.reactiveIntensity <= 0) {
       wakeStatesRef.current.clear();
-      auroraNodesRef.current.length = 0;
-      lastAuroraScreenRef.current = null;
     }
     scheduleRenderRef.current?.();
   }, [styleSettings]);
@@ -213,10 +223,18 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const syncCanvasSize = () => {
+    const syncViewportMetrics = () => {
+      const rect = vp.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const width = Math.max(1, vp.clientWidth);
-      const height = Math.max(1, vp.clientHeight);
+      const width = Math.max(1, Math.round(rect.width || vp.clientWidth || 1));
+      const height = Math.max(1, Math.round(rect.height || vp.clientHeight || 1));
+      viewportMetricsRef.current = {
+        width,
+        height,
+        left: rect.left,
+        top: rect.top,
+        dpr,
+      };
       const targetW = Math.round(width * dpr);
       const targetH = Math.round(height * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -224,6 +242,22 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
         canvas.height = targetH;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    const getParsedColors = (
+      dark: boolean,
+      farHex: string,
+      nearHex: string
+    ): { farRgb: RgbTuple; nearRgb: RgbTuple } => {
+      const key = `${dark ? 'd' : 'l'}:${farHex}:${nearHex}`;
+      if (!colorCacheRef.current || colorCacheRef.current.key !== key) {
+        colorCacheRef.current = {
+          key,
+          farRgb: parseHexColor(farHex, dark ? [58, 58, 58] : [247, 244, 236]),
+          nearRgb: parseHexColor(nearHex, dark ? [237, 237, 237] : [255, 254, 250]),
+        };
+      }
+      return colorCacheRef.current;
     };
 
     const getThemeSprites = (dark: boolean, nearHex: string, nearRgb: RgbTuple): ThemeSprites => {
@@ -239,17 +273,20 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
       return spriteCacheRef.current.sprites;
     };
 
+    syncViewportMetrics();
+
     const renderFrame = (now: number) => {
       rafIdRef.current = null;
+      if (pausedRef.current || document.hidden) {
+        lastFrameTimeRef.current = 0;
+        return;
+      }
 
       const prevTime = lastFrameTimeRef.current || now;
       const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
       lastFrameTimeRef.current = now;
 
-      syncCanvasSize();
-
-      const viewW = vp.clientWidth;
-      const viewH = vp.clientHeight;
+      const { width: viewW, height: viewH } = viewportMetricsRef.current;
       const scrollLeft = panRef.current.x;
       const scrollTop = panRef.current.y;
       const zoom = Math.max(0.1, zoomRef.current || 1);
@@ -257,13 +294,10 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
       const style = styleRef.current;
       const dark = style.isDark;
       const themePalette = dark ? style.themeColors.dark : style.themeColors.light;
-      const farRgb = parseHexColor(
+      const { farRgb, nearRgb } = getParsedColors(
+        dark,
         themePalette.farDotColor,
-        dark ? [58, 58, 58] : [247, 244, 236]
-      );
-      const nearRgb = parseHexColor(
-        themePalette.nearDotColor,
-        dark ? [237, 237, 237] : [255, 254, 250]
+        themePalette.nearDotColor
       );
       const intensityFactor = style.reactiveEnabled
         ? Math.max(0, Math.min(1, style.reactiveIntensity / 100))
@@ -283,7 +317,6 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
           ? 1
           : (STARFIELD_START_ZOOM - zoom) / (STARFIELD_START_ZOOM - STARFIELD_FULL_ZOOM);
       const starBlend = rawStarBlend * rawStarBlend * (3 - 2 * rawStarBlend);
-      // Continuous star jitter scale independent of discrete stride jumps
       const continuousJitterSpan = rawScreenStep * 2 * 0.68 * starBlend;
 
       // Proportional scaling when zooming out or in
@@ -294,11 +327,12 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
 
       const cursorRadiusPx = configuredRadius * zoomScale;
       const cursorRadiusSq = cursorRadiusPx * cursorRadiusPx;
-      // Dot inflation fades out in starry mode so only the cursor trail glow/glint is visible
       const extraRadius = BASE_EXTRA_RADIUS * zoomScale * (1 - starBlend) * intensityFactor;
       const baseRadius =
         (dark ? 0.92 : 1.02) *
         (zoom < 1 ? Math.max(0.68, Math.pow(zoom, 0.35)) : Math.min(1.22, 1 + (zoom - 1) * 0.14));
+
+      let hasSignificantDelta = false;
 
       // Smooth cursor glide & velocity tracking
       if (pointerActiveRef.current && targetPointerRef.current) {
@@ -306,105 +340,60 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
           smoothPointerRef.current = { ...targetPointerRef.current };
           prevStampPointerRef.current = { ...targetPointerRef.current };
           pointerVelocityRef.current = { vx: 0, vy: 0 };
+          hasSignificantDelta = true;
         } else {
           const prevSmoothX = smoothPointerRef.current.x;
           const prevSmoothY = smoothPointerRef.current.y;
-          const glideAlpha = 1 - Math.exp(-dt * 15);
-          smoothPointerRef.current.x +=
-            (targetPointerRef.current.x - smoothPointerRef.current.x) * glideAlpha;
-          smoothPointerRef.current.y +=
-            (targetPointerRef.current.y - smoothPointerRef.current.y) * glideAlpha;
+          const distToTarget = Math.hypot(
+            targetPointerRef.current.x - prevSmoothX,
+            targetPointerRef.current.y - prevSmoothY
+          );
+          if (distToTarget > 0.2) {
+            const glideAlpha = 1 - Math.exp(-dt * 15);
+            smoothPointerRef.current.x += (targetPointerRef.current.x - prevSmoothX) * glideAlpha;
+            smoothPointerRef.current.y += (targetPointerRef.current.y - prevSmoothY) * glideAlpha;
+            hasSignificantDelta = true;
+          } else {
+            smoothPointerRef.current.x = targetPointerRef.current.x;
+            smoothPointerRef.current.y = targetPointerRef.current.y;
+          }
 
           const instVx = (smoothPointerRef.current.x - prevSmoothX) / dt;
           const instVy = (smoothPointerRef.current.y - prevSmoothY) / dt;
           const velBlend = 1 - Math.exp(-dt * 12);
           pointerVelocityRef.current.vx += (instVx - pointerVelocityRef.current.vx) * velBlend;
           pointerVelocityRef.current.vy += (instVy - pointerVelocityRef.current.vy) * velBlend;
+          if (Math.hypot(pointerVelocityRef.current.vx, pointerVelocityRef.current.vy) < 1.5) {
+            pointerVelocityRef.current.vx = 0;
+            pointerVelocityRef.current.vy = 0;
+          } else {
+            hasSignificantDelta = true;
+          }
         }
       } else {
         const decayVel = Math.exp(-dt * 10);
         pointerVelocityRef.current.vx *= decayVel;
         pointerVelocityRef.current.vy *= decayVel;
+        if (Math.hypot(pointerVelocityRef.current.vx, pointerVelocityRef.current.vy) < 1.5) {
+          pointerVelocityRef.current.vx = 0;
+          pointerVelocityRef.current.vy = 0;
+        }
       }
 
       const pointer = pointerActiveRef.current ? smoothPointerRef.current : null;
       const wakeStates = wakeStatesRef.current;
-      const auroraNodes = auroraNodesRef.current;
 
       const riseAlpha = 1 - Math.exp(-dt * 14);
       const trailDecayFactor = Math.exp(-dt * 0.82);
       const offsetFollowAlpha = 1 - Math.exp(-dt * 13);
       const targetOffsetDecay = Math.exp(-dt * 3.4);
 
-      // In starry mode, only moving the cursor paints the wake so the resting sky stays calm
       const timeSinceMoveMs = now - lastMoveTimestampRef.current;
       const moveRecency = Math.max(0, 1 - Math.max(0, timeSinceMoveMs - 130) / 380);
       const trailMotionStrength =
         starBlend <= 0.01 ? 1 : Math.max((1 - starBlend) * 0.85, moveRecency);
 
-      // Update soft aurora trail ribbon nodes in world space
       const speedPx = Math.hypot(pointerVelocityRef.current.vx, pointerVelocityRef.current.vy);
-      const moveAngle =
-        speedPx > 8 ? Math.atan2(pointerVelocityRef.current.vy, pointerVelocityRef.current.vx) : 0;
-
-      if (pointer && trailMotionStrength > 0.03) {
-        const lastScreen = lastAuroraScreenRef.current;
-        const distSinceLastAurora = lastScreen
-          ? Math.hypot(pointer.x - lastScreen.x, pointer.y - lastScreen.y)
-          : Infinity;
-        const minSpacing = Math.max(14, cursorRadiusPx * 0.12);
-
-        const worldX = (scrollLeft + pointer.x) / zoom;
-        const worldY = (scrollTop + pointer.y) / zoom;
-        const speedNorm = Math.min(1, speedPx / 950);
-        const targetStrength =
-          moveRecency > 0.08
-            ? (0.62 + 0.38 * speedNorm) * trailMotionStrength
-            : 0.42 * (1 - starBlend);
-
-        if (distSinceLastAurora >= minSpacing || auroraNodes.length === 0) {
-          auroraNodes.push({
-            worldX,
-            worldY,
-            strength: targetStrength,
-            angle: moveAngle,
-            stretch: reducedMotion ? 1 : 1 + speedNorm * 0.42,
-            radiusMul: 0.82 + 0.24 * speedNorm,
-          });
-          if (auroraNodes.length > MAX_AURORA_NODES) {
-            auroraNodes.shift();
-          }
-          lastAuroraScreenRef.current = { x: pointer.x, y: pointer.y };
-        } else if (auroraNodes.length > 0 && targetStrength > 0.05) {
-          const head = auroraNodes[auroraNodes.length - 1];
-          const headLerp = 1 - Math.exp(-dt * 12);
-          head.worldX += (worldX - head.worldX) * headLerp;
-          head.worldY += (worldY - head.worldY) * headLerp;
-          head.strength = Math.max(head.strength, targetStrength);
-        }
-      } else {
-        lastAuroraScreenRef.current = null;
-      }
-
-      const auroraDecay = Math.exp(-dt * 1.45);
-      for (let i = auroraNodes.length - 1; i >= 0; i--) {
-        const node = auroraNodes[i];
-        // Keep gentle stationary aura only when pointer is resting in normal zoom
-        const isHeadResting =
-          i === auroraNodes.length - 1 &&
-          pointer !== null &&
-          starBlend < 0.95 &&
-          moveRecency <= 0.05;
-        if (isHeadResting) {
-          const restTarget = 0.38 * (1 - starBlend);
-          node.strength += (restTarget - node.strength) * (1 - Math.exp(-dt * 4));
-        } else {
-          node.strength *= auroraDecay;
-        }
-        if (node.strength <= 0.008) {
-          auroraNodes.splice(i, 1);
-        }
-      }
 
       const rawMinIx = Math.floor((scrollLeft - rawScreenStep) / rawScreenStep);
       const rawMaxIx = Math.ceil((scrollLeft + viewW + rawScreenStep) / rawScreenStep);
@@ -418,7 +407,6 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
 
       const touchedKeys = new Set<number>();
 
-      // Normalized cursor velocity for subtle fluid magnetic drift
       const speedNorm = Math.min(1, speedPx / 750);
       const dirVx = speedPx > 12 ? (pointerVelocityRef.current.vx / speedPx) * speedNorm : 0;
       const dirVy = speedPx > 12 ? (pointerVelocityRef.current.vy / speedPx) * speedNorm : 0;
@@ -499,11 +487,10 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
                 const smoothT = t * t * (3 - 2 * t);
                 const eased = smoothT * stampWeight;
 
-                // Subtle fluid magnetic displacement: gentle radial parting + cursor flow pull
                 let targetOx = 0;
                 let targetOy = 0;
                 if (magneticScale > 0.01) {
-                  const radialBell = t * t * (1 - t) * 6.75; // Smoothly 0 at center and edge
+                  const radialBell = t * t * (1 - t) * 6.75;
                   const invDist = dist > 0.5 ? 1 / dist : 0;
                   const radialPush = radialBell * 2.5 * magneticScale * stampWeight;
                   const flowPull = smoothT * 2.0 * magneticScale * stampWeight;
@@ -512,7 +499,7 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
                 }
 
                 const key = packGridKey(ix, iy);
-                let state = wakeStates.get(key);
+                const state = wakeStates.get(key);
                 if (!state) {
                   const initEnergy = eased * riseAlpha;
                   if (initEnergy > DECAY_EPSILON || Math.hypot(targetOx, targetOy) > OFFSET_EPSILON) {
@@ -524,8 +511,13 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
                       ty: targetOy,
                     });
                     touchedKeys.add(key);
+                    hasSignificantDelta = true;
                   }
                 } else {
+                  const prevE = state.energy;
+                  const prevOx = state.ox;
+                  const prevOy = state.oy;
+
                   if (eased >= state.energy) {
                     state.energy += (eased - state.energy) * riseAlpha;
                   } else if (!touchedKeys.has(key)) {
@@ -546,6 +538,14 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
                     state.oy += (state.ty - state.oy) * offsetFollowAlpha;
                   }
                   touchedKeys.add(key);
+
+                  if (
+                    Math.abs(state.energy - prevE) > 0.002 ||
+                    Math.abs(state.ox - prevOx) > 0.025 ||
+                    Math.abs(state.oy - prevOy) > 0.025
+                  ) {
+                    hasSignificantDelta = true;
+                  }
                 }
               }
             }
@@ -562,6 +562,7 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
         const [ix, iy] = unpackGridKey(key);
         if (getParityVisibility(ix, iy, zoom) <= 0.01) {
           wakeStates.delete(key);
+          hasSignificantDelta = true;
           return;
         }
         if (!touchedKeys.has(key)) {
@@ -570,6 +571,7 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
           state.ty *= targetOffsetDecay;
           state.ox += (state.tx - state.ox) * offsetFollowAlpha;
           state.oy += (state.ty - state.oy) * offsetFollowAlpha;
+          hasSignificantDelta = true;
         }
         if (
           state.energy <= DECAY_EPSILON &&
@@ -577,6 +579,7 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
           Math.abs(state.oy) <= OFFSET_EPSILON
         ) {
           wakeStates.delete(key);
+          hasSignificantDelta = true;
         }
       });
 
@@ -584,9 +587,6 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
 
       const sprites = getThemeSprites(dark, themePalette.nearDotColor, nearRgb);
       const nowSec = now * 0.001;
-      if (auroraNodes.length > 0) {
-        auroraNodes.length = 0;
-      }
 
       // PASS 2: Base Grid (>= 48% zoom) OR Starry Sky Transition (48% -> 28%)
       const baseDotAlpha = dark ? 1 : 0.52;
@@ -728,8 +728,6 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
         if (brightStars.length > 0) {
           for (let i = 0; i < brightStars.length; i++) {
             const s = brightStars[i];
-
-            // Crisp 4-point glint (no glow) on the brightest ~8% resting stars in starry sky mode
             if (s.starLum > 0.92) {
               const starPeak = (s.starLum - 0.92) / 0.08;
               const glintR = s.r * (3.0 + starPeak * 1.6);
@@ -758,7 +756,7 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
         }
       }
 
-      // PASS 3 & 4: Active Magnetic Dots, Monochromatic Radial Glows & 4-Point Sparkle Glints
+      // PASS 3 & 4: Active Magnetic Dots (batched by quantized fill style) & 4-Point Sparkle Glints
       if (wakeStates.size > 0) {
         const activeRenderList: Array<{
           sx: number;
@@ -807,33 +805,50 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
           });
         });
 
-        // Pass 3: Magnetically displaced dot/star cores (pure crisp rendering without glow)
+        // Pass 3: Batch active cores into quantized fillStyle buckets to minimize draw calls
+        const styleBuckets = new Map<string, Array<{ x: number; y: number; r: number }>>();
         for (let i = 0; i < activeRenderList.length; i++) {
           const item = activeRenderList[i];
           const starSizeMul = 1 - starBlend + starBlend * (0.55 + item.starLum * 0.95);
           const radius = baseRadius * starSizeMul + item.energy * extraRadius;
 
+          let rawLift: number;
+          let rawAlpha: number;
           if (dark) {
-            const lift = item.energy * (0.62 + 0.38 * item.starLum) + starBlend * item.starLum * 0.65;
-            const [r, g, b] = mixRgb(farRgb, nearRgb, lift);
+            rawLift = item.energy * (0.62 + 0.38 * item.starLum) + starBlend * item.starLum * 0.65;
             const baseAlpha = starBlend > 0.01 ? 0.56 + starBlend * item.starLum * 0.34 : 1;
-            const alpha = Math.min(0.96, (baseAlpha + item.energy * 0.38) * item.vis);
-            ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+            rawAlpha = Math.min(0.96, (baseAlpha + item.energy * 0.38) * item.vis);
           } else {
-            const lift = item.energy * (0.72 + 0.28 * item.starLum) + starBlend * item.starLum * 0.65;
-            const [r, g, b] = mixRgb(farRgb, nearRgb, lift);
-            const alpha = Math.min(
+            rawLift = item.energy * (0.72 + 0.28 * item.starLum) + starBlend * item.starLum * 0.65;
+            rawAlpha = Math.min(
               0.94,
               (0.52 + item.energy * (0.28 + item.starLum * 0.14) + starBlend * item.starLum * 0.16) *
                 item.vis
             );
-            ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
           }
 
-          ctx.beginPath();
-          ctx.arc(item.sx, item.sy, radius, 0, Math.PI * 2);
-          ctx.fill();
+          const qLift = Math.round(Math.max(0, Math.min(1, rawLift)) * 16) / 16;
+          const qAlpha = Math.round(Math.max(0, Math.min(1, rawAlpha)) * 16) / 16;
+          const [r, g, b] = mixRgb(farRgb, nearRgb, qLift);
+          const fillKey = `rgba(${r},${g},${b},${qAlpha.toFixed(2)})`;
+          let bucket = styleBuckets.get(fillKey);
+          if (!bucket) {
+            bucket = [];
+            styleBuckets.set(fillKey, bucket);
+          }
+          bucket.push({ x: item.sx, y: item.sy, r: radius });
         }
+
+        styleBuckets.forEach((dots, fillStyle) => {
+          ctx.fillStyle = fillStyle;
+          ctx.beginPath();
+          for (let i = 0; i < dots.length; i++) {
+            const d = dots[i];
+            ctx.moveTo(d.x + d.r, d.y);
+            ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+          }
+          ctx.fill();
+        });
 
         // Pass 4: Selective 4-Point Star Glints along the peak cursor wake
         for (let i = 0; i < activeRenderList.length; i++) {
@@ -841,9 +856,10 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
           if (item.starLum <= 0.78 || item.energy <= 0.2) continue;
 
           const lumRank = (item.starLum - 0.78) / 0.22;
-          const twinkle = reducedMotion
-            ? 1
-            : 0.86 + 0.14 * Math.sin(nowSec * 2.1 + item.starLum * 19.7);
+          const twinkle =
+            reducedMotion || timeSinceMoveMs > 650
+              ? 1
+              : 0.86 + 0.14 * Math.sin(nowSec * 2.1 + item.starLum * 19.7);
           const glintAlpha =
             Math.pow(item.energy, 1.2) * (0.24 + 0.52 * lumRank) * twinkle * item.vis;
 
@@ -863,27 +879,14 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
         ctx.globalAlpha = 1;
       }
 
-      const isCursorMoving =
-        pointerActiveRef.current &&
-        targetPointerRef.current &&
-        smoothPointerRef.current &&
-        Math.hypot(
-          targetPointerRef.current.x - smoothPointerRef.current.x,
-          targetPointerRef.current.y - smoothPointerRef.current.y
-        ) > 0.35;
+      // Continue animating only while motion/decay is still settling (auto-stops to 0 FPS at rest)
+      const isRecentlyMoved = pointerActiveRef.current && timeSinceMoveMs <= 650 && intensityFactor > 0.001;
+      const shouldContinue =
+        hasSignificantDelta ||
+        isRecentlyMoved ||
+        (!pointerActiveRef.current && wakeStates.size > 0);
 
-      const keepIdleGlow =
-        !reducedMotion &&
-        starBlend < 0.98 &&
-        pointerActiveRef.current &&
-        intensityFactor > 0.001;
-
-      if (
-        keepIdleGlow ||
-        wakeStates.size > 0 ||
-        auroraNodes.length > 0 ||
-        (isCursorMoving && intensityFactor > 0.001)
-      ) {
+      if (shouldContinue && !pausedRef.current && !document.hidden) {
         rafIdRef.current = requestAnimationFrame(renderFrame);
       } else {
         lastFrameTimeRef.current = 0;
@@ -891,12 +894,14 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
     };
 
     const scheduleRender = () => {
+      if (pausedRef.current || document.hidden) return;
       if (rafIdRef.current === null) {
         rafIdRef.current = requestAnimationFrame(renderFrame);
       }
     };
 
     const renderNow = () => {
+      if (pausedRef.current || document.hidden) return;
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -908,10 +913,10 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
     onRegisterRender?.(renderNow);
 
     const updatePointerFromEvent = (clientX: number, clientY: number) => {
-      const rect = vp.getBoundingClientRect();
+      const { left, top } = viewportMetricsRef.current;
       targetPointerRef.current = {
-        x: clientX - rect.left,
-        y: clientY - rect.top,
+        x: clientX - left,
+        y: clientY - top,
       };
       lastMoveTimestampRef.current = performance.now();
       pointerActiveRef.current = true;
@@ -921,10 +926,12 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
     };
 
     const handlePointerMove = (e: PointerEvent) => {
+      if (pausedRef.current) return;
       updatePointerFromEvent(e.clientX, e.clientY);
     };
 
     const handlePointerDown = (e: PointerEvent) => {
+      if (pausedRef.current) return;
       updatePointerFromEvent(e.clientX, e.clientY);
     };
 
@@ -944,11 +951,26 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
       scheduleRender();
     };
 
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafIdRef.current !== null) {
+          cancelAnimationFrame(rafIdRef.current);
+          rafIdRef.current = null;
+        }
+        lastFrameTimeRef.current = 0;
+      } else {
+        scheduleRender();
+      }
+    };
+
     const resizeObserver = new ResizeObserver(() => {
+      syncViewportMetrics();
       scheduleRender();
     });
     resizeObserver.observe(vp);
 
+    window.addEventListener('resize', syncViewportMetrics, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     vp.addEventListener('pointermove', handlePointerMove, { passive: true });
     vp.addEventListener('pointerdown', handlePointerDown, { passive: true });
     vp.addEventListener('pointerup', handlePointerUpOrCancel, { passive: true });
@@ -967,6 +989,8 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
       scheduleRenderRef.current = null;
       onRegisterRender?.(null);
       resizeObserver.disconnect();
+      window.removeEventListener('resize', syncViewportMetrics);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       vp.removeEventListener('pointermove', handlePointerMove);
       vp.removeEventListener('pointerdown', handlePointerDown);
       vp.removeEventListener('pointerup', handlePointerUpOrCancel);
@@ -1026,4 +1050,5 @@ export const ReactiveDotGrid: React.FC<ReactiveDotGridProps> = ({
       )}
     </>
   );
-};
+});
+

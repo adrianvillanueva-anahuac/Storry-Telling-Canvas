@@ -4,6 +4,7 @@ import { ExternalLink, Link2, Play, Repeat, Unlink, Video, X } from 'lucide-reac
 import { DrawingToolsBar } from './DrawingToolsBar';
 import { ResolvedImg } from '../ResolvedImg';
 import { VideoRangePreviewPlayer } from '../VideoRangePreviewPlayer';
+import { resolveMediaUrl } from '../../services/mediaCache';
 import { useLanguage } from '../../hooks/useLanguage';
 import {
   NodeLayerKey,
@@ -48,11 +49,18 @@ const LAYER_COLORS = {
   descripcion: '#10b981',
 };
 
+const DEFAULT_FIGURE_BBOX = { x: -60, y: -60, width: 120, height: 120, cx: 0, cy: 0, radius: 60 };
+const FIGURE_BBOX_CACHE = new Map<string, typeof DEFAULT_FIGURE_BBOX>();
+const MAX_BBOX_CACHE = 400;
+
 export const getFigureBBox = (fig: DrawingElement | undefined) => {
-  if (!fig || !fig.d) return { x: -60, y: -60, width: 120, height: 120, cx: 0, cy: 0, radius: 60 };
+  if (!fig || !fig.d) return DEFAULT_FIGURE_BBOX;
+  const cached = FIGURE_BBOX_CACHE.get(fig.d);
+  if (cached) return cached;
+
   const matches = fig.d.match(/[-+]?(?:\d*\.\d+|\d+)/g);
   if (!matches || matches.length < 2) {
-    return { x: -60, y: -60, width: 120, height: 120, cx: 0, cy: 0, radius: 60 };
+    return DEFAULT_FIGURE_BBOX;
   }
   let minX = Infinity;
   let maxX = -Infinity;
@@ -69,7 +77,7 @@ export const getFigureBBox = (fig: DrawingElement | undefined) => {
     }
   }
   if (minX === Infinity || maxX === -Infinity || minY === Infinity || maxY === -Infinity) {
-    return { x: -60, y: -60, width: 120, height: 120, cx: 0, cy: 0, radius: 60 };
+    return DEFAULT_FIGURE_BBOX;
   }
   const pad = 12;
   const w = Math.max(30, maxX - minX);
@@ -81,7 +89,13 @@ export const getFigureBBox = (fig: DrawingElement | undefined) => {
   const cx = minX + w / 2;
   const cy = minY + h / 2;
   const radius = Math.max(30, Math.sqrt((w / 2) * (w / 2) + (h / 2) * (h / 2)));
-  return { x, y, width, height, cx, cy, radius };
+  const result = { x, y, width, height, cx, cy, radius };
+  if (FIGURE_BBOX_CACHE.size >= MAX_BBOX_CACHE) {
+    const oldestKey = FIGURE_BBOX_CACHE.keys().next().value;
+    if (oldestKey !== undefined) FIGURE_BBOX_CACHE.delete(oldestKey);
+  }
+  FIGURE_BBOX_CACHE.set(fig.d, result);
+  return result;
 };
 
 export const PinningModal: React.FC<PinningModalProps> = ({
@@ -201,17 +215,34 @@ export const PinningModal: React.FC<PinningModalProps> = ({
     rectY: number;
   } | null>(null);
 
+  const pinDragRectRef = useRef<DOMRect | null>(null);
+  const pointerMoveRafRef = useRef<number | null>(null);
+  const pendingFreehandPtsRef = useRef<SvgPoint[]>([]);
+  const pendingPointerPosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pointerMoveRafRef.current !== null) {
+        cancelAnimationFrame(pointerMoveRafRef.current);
+        pointerMoveRafRef.current = null;
+      }
+    };
+  }, []);
+
   const activeLayerVideos = getLayerVideos(node.videos, activeLayer);
   const hasActiveLayerVideos = activeLayerVideos.length > 0;
   const getVideoTitleByGlobalId = (globalId: string) =>
     globalVideos.find((g) => g.id === globalId)?.name || t('dashboard.videoRef');
 
-  // Preload image dimensions immediately so viewBox is stable from frame 0
+  // Preload image dimensions immediately so viewBox is stable from frame 0 (resolving fsmedia:// safely)
   useEffect(() => {
-    if (node.image) {
+    if (!node.image) return;
+    let cancelled = false;
+    resolveMediaUrl(node.image).then((resolved) => {
+      if (cancelled || !resolved) return;
       const img = new Image();
-      img.src = node.image;
       const onDims = () => {
+        if (cancelled) return;
         if (img.naturalWidth && img.naturalHeight) {
           setImageDims({ width: img.naturalWidth, height: img.naturalHeight });
           if (node.imageWidth !== img.naturalWidth || node.imageHeight !== img.naturalHeight) {
@@ -222,12 +253,15 @@ export const PinningModal: React.FC<PinningModalProps> = ({
           }
         }
       };
+      img.onload = onDims;
+      img.src = resolved;
       if (img.complete && img.naturalWidth) {
         onDims();
-      } else {
-        img.onload = onDims;
       }
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [node.image, node.id]);
 
   useEffect(() => {
@@ -639,15 +673,24 @@ export const PinningModal: React.FC<PinningModalProps> = ({
     }
   };
 
-  const handlePointerMoveSVG = (e: React.PointerEvent) => {
+  const flushPointerMoveSVG = () => {
+    pointerMoveRafRef.current = null;
+
     if (isDrawingPath && (activeTool === 'pencil' || activeTool === 'highlighter')) {
-      const pt = getSVGPoint(e.clientX, e.clientY);
-      setCurrentPathPoints((prev) => [...prev, pt]);
+      const queued = pendingFreehandPtsRef.current;
+      if (queued.length > 0) {
+        pendingFreehandPtsRef.current = [];
+        setCurrentPathPoints((prev) => [...prev, ...queued]);
+      }
       return;
     }
 
+    const pos = pendingPointerPosRef.current;
+    pendingPointerPosRef.current = null;
+    if (!pos) return;
+
     if (isDrawingPath && isDragShapeTool(activeTool)) {
-      const pt = getSVGPoint(e.clientX, e.clientY);
+      const pt = getSVGPoint(pos.clientX, pos.clientY);
       setDragCurrentPoint(pt);
       return;
     }
@@ -657,7 +700,7 @@ export const PinningModal: React.FC<PinningModalProps> = ({
       const activeFig = drawings.find((d) => d.id === activeFigureId);
       if (!activeFig) return;
 
-      const pt = getSVGPoint(e.clientX, e.clientY);
+      const pt = getSVGPoint(pos.clientX, pos.clientY);
       const init = initialTransformRef.current;
       const bbox = getFigureBBox(activeFig);
       const originX = activeFig.type === 'figure' ? 0 : bbox.cx;
@@ -735,7 +778,7 @@ export const PinningModal: React.FC<PinningModalProps> = ({
     if (draggingPinId && imageWrapperRef.current) {
       const down = pinPointerDownRef.current;
       if (down && down.pinId === draggingPinId) {
-        const dist = Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY);
+        const dist = Math.hypot(pos.clientX - down.clientX, pos.clientY - down.clientY);
         if (!down.moved && dist < 5) {
           return;
         }
@@ -743,20 +786,54 @@ export const PinningModal: React.FC<PinningModalProps> = ({
       }
       if (isReadOnly) return;
       suppressPinClickRef.current = true;
-      const rect = imageWrapperRef.current.getBoundingClientRect();
-      const pctX = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-      const pctY = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+      const rect = pinDragRectRef.current ?? (pinDragRectRef.current = imageWrapperRef.current.getBoundingClientRect());
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const pctX = Math.max(0, Math.min(100, ((pos.clientX - rect.left) / rect.width) * 100));
+      const pctY = Math.max(0, Math.min(100, ((pos.clientY - rect.top) / rect.height) * 100));
 
       setPins((prev) => prev.map((p) => (p.id === draggingPinId ? { ...p, x: pctX, y: pctY } : p)));
     }
   };
 
+  const handlePointerMoveSVG = (e: React.PointerEvent) => {
+    if (isDrawingPath && (activeTool === 'pencil' || activeTool === 'highlighter')) {
+      const pt = getSVGPoint(e.clientX, e.clientY);
+      pendingFreehandPtsRef.current.push(pt);
+      if (pointerMoveRafRef.current === null) {
+        pointerMoveRafRef.current = requestAnimationFrame(flushPointerMoveSVG);
+      }
+      return;
+    }
+
+    if (
+      (isDrawingPath && isDragShapeTool(activeTool)) ||
+      (manipAction && activeFigureId && startManipCoords && initialTransformRef.current) ||
+      (draggingPinId && imageWrapperRef.current)
+    ) {
+      pendingPointerPosRef.current = { clientX: e.clientX, clientY: e.clientY };
+      if (pointerMoveRafRef.current === null) {
+        pointerMoveRafRef.current = requestAnimationFrame(flushPointerMoveSVG);
+      }
+    }
+  };
+
   const handlePointerUpSVG = () => {
+    pinDragRectRef.current = null;
+    if (pointerMoveRafRef.current !== null) {
+      cancelAnimationFrame(pointerMoveRafRef.current);
+      pointerMoveRafRef.current = null;
+    }
+    const extraFreehandPts = pendingFreehandPtsRef.current;
+    pendingFreehandPtsRef.current = [];
+    pendingPointerPosRef.current = null;
+
     if (isDrawingPath) {
       setIsDrawingPath(false);
+      const finalPathPoints =
+        extraFreehandPts.length > 0 ? [...currentPathPoints, ...extraFreehandPts] : currentPathPoints;
 
-      if ((activeTool === 'pencil' || activeTool === 'highlighter') && currentPathPoints.length > 0) {
-        const d = buildFreehandPath(currentPathPoints);
+      if ((activeTool === 'pencil' || activeTool === 'highlighter') && finalPathPoints.length > 0) {
+        const d = buildFreehandPath(finalPathPoints);
         const isHighlighter = activeTool === 'highlighter';
         const effectiveWidth = isHighlighter
           ? Math.round(Math.max(14, pencilThickness * 2.8) * svgUnit)

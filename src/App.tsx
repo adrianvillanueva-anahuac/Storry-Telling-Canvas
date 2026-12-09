@@ -497,12 +497,48 @@ export default function App() {
   // Undo / Redo History (10 Undo steps, 10 Redo steps)
   const appStateRef = useRef<AppState>(appState);
   appStateRef.current = appState;
+  const activeProjectIdRef = useRef<string>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const currentUserRef = useRef(currentUser);
+  currentUserRef.current = currentUser;
+  const selectedItemsRef = useRef(selectedItems);
+  selectedItemsRef.current = selectedItems;
+  const activeDragElementRef = useRef(activeDragElement);
+  activeDragElementRef.current = activeDragElement;
+  const tempConnectionRef = useRef(tempConnection);
+  tempConnectionRef.current = tempConnection;
+  const selectionBoxRef = useRef(selectionBox);
+  selectionBoxRef.current = selectionBox;
+  const hoveredDropContainerIdRef = useRef(hoveredDropContainerId);
+  hoveredDropContainerIdRef.current = hoveredDropContainerId;
+  const snapGuidesRef = useRef(snapGuides);
+  snapGuidesRef.current = snapGuides;
+  const hiddenNodeIdsRef = useRef<Set<string>>(new Set());
+  const hiddenTextIdsRef = useRef<Set<string>>(new Set());
+  const seededFirstProjectRef = useRef(false);
   const undoStackRef = useRef<CanvasSnapshot[]>([]);
   const redoStackRef = useRef<CanvasSnapshot[]>([]);
   const [undoCount, setUndoCount] = useState(0);
   const [redoCount, setRedoCount] = useState(0);
   const dragPreActionSnapshotRef = useRef<CanvasSnapshot | null>(null);
+  const dragSnapshotCapturedRef = useRef(false);
+  const dragMoveRafRef = useRef<number | null>(null);
+  const pendingDragMoveRef = useRef<{
+    clientX: number;
+    clientY: number;
+    altKey: boolean;
+    pointerType: string;
+  } | null>(null);
   const lastCoalesceRef = useRef<{ key: string; timestamp: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (dragMoveRafRef.current !== null) {
+        cancelAnimationFrame(dragMoveRafRef.current);
+        dragMoveRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Clear selection and undo/redo history when switching projects
   useEffect(() => {
@@ -740,15 +776,19 @@ export default function App() {
     applyRestoredSnapshot(targetSnap, currentSnap);
   }, [activeProjectId, isReadOnly, captureCanvasSnapshot, applyRestoredSnapshot]);
 
-  // Subscribe to Projects Collection in Firestore (Authenticated only)
+  // Subscribe to Projects Collection in Firestore (Authenticated only — stable subscription)
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !firebaseUser) {
+      seededFirstProjectRef.current = false;
+      return;
+    }
 
     const fbEmail = (firebaseUser.email || '').trim().toLowerCase();
-    const isAdminUser = fbEmail === 'adrian.byakko@gmail.com' || currentUser.role === 'Admin';
 
     const unsub = subscribeProjects((projList) => {
       setProjects(projList);
+      const userNow = currentUserRef.current;
+      const isAdminUser = fbEmail === 'adrian.byakko@gmail.com' || userNow.role === 'Admin';
       const accessible = isAdminUser
         ? projList
         : projList.filter(
@@ -759,28 +799,60 @@ export default function App() {
               Object.keys(p.participants).length === 0
           );
 
-      if (projList.length === 0 && (currentUser.role === 'Admin' || currentUser.role === 'Editor')) {
-        // Automatically seed first project if database is empty
+      if (
+        projList.length === 0 &&
+        !seededFirstProjectRef.current &&
+        (userNow.role === 'Admin' || userNow.role === 'Editor')
+      ) {
+        seededFirstProjectRef.current = true;
         createProject(
           tRef.current('app.seedProjectTitle'),
           tRef.current('app.seedProjectDesc'),
           firebaseUser.uid,
           fbEmail,
-          firebaseUser.displayName || currentUser.name
-        ).then((newId) => {
-          setActiveProjectId(newId);
+          firebaseUser.displayName || userNow.name
+        )
+          .then((newId) => {
+            setActiveProjectId(newId);
+            setTimeout(() => centerCanvas(), 200);
+          })
+          .catch(() => {
+            seededFirstProjectRef.current = false;
+          });
+      } else {
+        const currentProjId = activeProjectIdRef.current;
+        if (accessible.length > 0 && (!currentProjId || !accessible.some((p) => p.id === currentProjId))) {
+          setActiveProjectId(accessible[0].id);
           setTimeout(() => centerCanvas(), 200);
-        });
-      } else if (accessible.length > 0 && (!activeProjectId || !accessible.some((p) => p.id === activeProjectId))) {
-        setActiveProjectId(accessible[0].id);
-        setTimeout(() => centerCanvas(), 200);
-      } else if (accessible.length === 0 && activeProjectId) {
-        setActiveProjectId('');
+        } else if (accessible.length === 0 && currentProjId) {
+          setActiveProjectId('');
+        }
       }
     });
 
     return () => unsub();
-  }, [authReady, firebaseUser, activeProjectId, currentUser.role, currentUser.name]);
+  }, [authReady, firebaseUser]);
+
+  // Reconcile active project locally when role changes without re-subscribing to Firestore
+  useEffect(() => {
+    if (!authReady || !firebaseUser || projects.length === 0) return;
+    const fbEmail = (firebaseUser.email || '').trim().toLowerCase();
+    const isAdminUser = fbEmail === 'adrian.byakko@gmail.com' || currentUser.role === 'Admin';
+    const accessible = isAdminUser
+      ? projects
+      : projects.filter(
+          (p) =>
+            p.ownerId === firebaseUser.uid ||
+            Boolean(p.participants && fbEmail in p.participants) ||
+            !p.participants ||
+            Object.keys(p.participants).length === 0
+        );
+    if (accessible.length > 0 && (!activeProjectId || !accessible.some((p) => p.id === activeProjectId))) {
+      setActiveProjectId(accessible[0].id);
+    } else if (accessible.length === 0 && activeProjectId) {
+      setActiveProjectId('');
+    }
+  }, [authReady, firebaseUser, projects, activeProjectId, currentUser.role]);
 
   // Subscribe to Real-Time Canvas Subcollections for the Active Project
   useEffect(() => {
@@ -875,6 +947,20 @@ export default function App() {
     return () => unsubActors();
   }, [authReady, firebaseUser, activeProjectId]);
 
+  // Lightweight signature of node media URLs so media reconciliation/migration effects
+  // never re-run on position-only drag frames
+  const nodeMediaSignature = useMemo(() => {
+    const nodesList = Object.values(appState.nodes);
+    let sig = '';
+    for (let i = 0; i < nodesList.length; i++) {
+      const n = nodesList[i];
+      if (n.image || n.mapImage) {
+        sig += `${n.id}|${n.image || ''}|${n.mapImage || ''};`;
+      }
+    }
+    return sig;
+  }, [appState.nodes]);
+
   // Reconcile any node whose managed image URL was already removed from Image DB
   useEffect(() => {
     if (!authReady || !firebaseUser || !activeProjectId || !imagesDbLoaded) return;
@@ -894,7 +980,7 @@ export default function App() {
     const updatedNodes: Record<string, WorkflowNode> = {};
     let hasOrphans = false;
 
-    Object.entries(appState.nodes).forEach(([id, node]) => {
+    Object.entries(appStateRef.current.nodes).forEach(([id, node]) => {
       const mainNorm = normalizeUrl(node.image);
       const mapNorm = normalizeUrl(node.mapImage);
       const mainOrphan =
@@ -937,7 +1023,7 @@ export default function App() {
     activeProjectId,
     imagesDbLoaded,
     imagesDbList,
-    appState.nodes,
+    nodeMediaSignature,
     isReadOnly,
   ]);
 
@@ -961,7 +1047,7 @@ export default function App() {
       }
     });
 
-    Object.values(appState.nodes).forEach((node) => {
+    Object.values(appStateRef.current.nodes).forEach((node) => {
       if (
         typeof node.image === 'string' &&
         node.image.startsWith('/uploads/') &&
@@ -978,7 +1064,7 @@ export default function App() {
       }
     });
 
-    (appState.actors || []).forEach((actor) => {
+    (appStateRef.current.actors || []).forEach((actor) => {
       if (
         typeof actor.thumbnailUrl === 'string' &&
         actor.thumbnailUrl.startsWith('/uploads/') &&
@@ -1029,7 +1115,7 @@ export default function App() {
             });
           }
 
-          const matchingNodes = Object.values(appState.nodes).filter(
+          const matchingNodes = Object.values(appStateRef.current.nodes).filter(
             (n) => n.image === localUrl || n.mapImage === localUrl
           );
           for (const node of matchingNodes) {
@@ -1041,7 +1127,7 @@ export default function App() {
             await saveNodeToFirestore(activeProjectId, updatedNode);
           }
 
-          const matchingActors = (appState.actors || []).filter(
+          const matchingActors = (appStateRef.current.actors || []).filter(
             (a) => a.thumbnailUrl === localUrl
           );
           for (const actor of matchingActors) {
@@ -1066,7 +1152,7 @@ export default function App() {
     activeProjectId,
     imagesDbLoaded,
     imagesDbList,
-    appState.nodes,
+    nodeMediaSignature,
     appState.actors,
     isReadOnly,
   ]);
@@ -1778,7 +1864,8 @@ export default function App() {
 
     if (isReadOnly) return;
     if (!canvasRef.current) return;
-    dragPreActionSnapshotRef.current = captureCanvasSnapshot(appStateRef.current);
+    dragPreActionSnapshotRef.current = null;
+    dragSnapshotCapturedRef.current = false;
     const canvasRect = canvasRef.current.getBoundingClientRect();
 
     const currentX =
@@ -1876,42 +1963,36 @@ export default function App() {
     setActiveLinePopover(null);
   };
 
-  // Global Pointer Move
-  const handleGlobalPointerMove = (e: React.PointerEvent) => {
-    if (
-      e.pointerType === 'touch' &&
-      (pinchStateRef.current || activeTouchPointsRef.current.size >= 2 || suppressTouchUntilZeroRef.current)
-    ) {
-      return;
-    }
+  // Flush RAF-coalesced pointer move for selectionBox, tempConnection, or activeDragElement
+  const flushPendingPointerMove = () => {
+    dragMoveRafRef.current = null;
+    const pending = pendingDragMoveRef.current;
+    pendingDragMoveRef.current = null;
+    if (!pending || !canvasRef.current) return;
 
-    if (isPanningCanvas && viewportRef.current) {
-      const x = e.pageX - viewportRef.current.offsetLeft;
-      const y = e.pageY - viewportRef.current.offsetTop;
-      const nextCamX = panStart.scrollLeft - (x - panStart.x) * 1.3;
-      const nextCamY = panStart.scrollTop - (y - panStart.y) * 1.3;
-      applyCameraTransform(currentZoomRef.current, nextCamX, nextCamY);
-      return;
-    }
+    const cRect = canvasRef.current.getBoundingClientRect();
+    const liveZoom = currentZoomRef.current;
+    const curState = appStateRef.current;
 
-    if (selectionBox && canvasRef.current) {
-      const cRect = canvasRef.current.getBoundingClientRect();
-      const liveZoom = currentZoomRef.current;
-      const curX = (e.clientX - cRect.left) / liveZoom;
-      const curY = (e.clientY - cRect.top) / liveZoom;
+    const curSelectionBox = selectionBoxRef.current;
+    if (curSelectionBox) {
+      const curX = (pending.clientX - cRect.left) / liveZoom;
+      const curY = (pending.clientY - cRect.top) / liveZoom;
 
-      const minX = Math.min(selectionBox.startX, curX);
-      const maxX = Math.max(selectionBox.startX, curX);
-      const minY = Math.min(selectionBox.startY, curY);
-      const maxY = Math.max(selectionBox.startY, curY);
+      const minX = Math.min(curSelectionBox.startX, curX);
+      const maxX = Math.max(curSelectionBox.startX, curX);
+      const minY = Math.min(curSelectionBox.startY, curY);
+      const maxY = Math.max(curSelectionBox.startY, curY);
 
       setSelectionBox((prev) => (prev ? { ...prev, currentX: curX, currentY: curY } : null));
 
       if (maxX - minX > 3 || maxY - minY > 3) {
-        const nextSelection: Record<string, 'node' | 'text'> = { ...selectionBox.baseSelection };
+        const nextSelection: Record<string, 'node' | 'text'> = { ...curSelectionBox.baseSelection };
+        const curHiddenNodes = hiddenNodeIdsRef.current;
+        const curHiddenTexts = hiddenTextIdsRef.current;
 
-        Object.values(appState.nodes).forEach((n) => {
-          if (hiddenNodeIds.has(n.id)) return;
+        Object.values(curState.nodes).forEach((n) => {
+          if (curHiddenNodes.has(n.id)) return;
           const nx = parseFloat(n.x) || 0;
           const ny = parseFloat(n.y) || 0;
           const nw = 220;
@@ -1921,8 +2002,8 @@ export default function App() {
           }
         });
 
-        Object.values(appState.texts).forEach((t) => {
-          if (hiddenTextIds.has(t.id)) return;
+        Object.values(curState.texts).forEach((t) => {
+          if (curHiddenTexts.has(t.id)) return;
           const tx = parseFloat(t.x) || 0;
           const ty = parseFloat(t.y) || 0;
 
@@ -1960,14 +2041,13 @@ export default function App() {
       return;
     }
 
-    if (tempConnection && canvasRef.current) {
-      const cRect = canvasRef.current.getBoundingClientRect();
-      const liveZoom = currentZoomRef.current;
-      const curX = (e.clientX - cRect.left) / liveZoom;
-      const curY = (e.clientY - cRect.top) / liveZoom;
+    const curTempConn = tempConnectionRef.current;
+    if (curTempConn) {
+      const curX = (pending.clientX - cRect.left) / liveZoom;
+      const curY = (pending.clientY - cRect.top) / liveZoom;
 
       const APPROACH_RADIUS = 110;
-      const READY_RADIUS = e.pointerType === 'touch' ? 28 : 18;
+      const READY_RADIUS = pending.pointerType === 'touch' ? 28 : 18;
       const PORTS: ('top' | 'bottom' | 'left' | 'right')[] = ['top', 'bottom', 'left', 'right'];
 
       let bestTarget: {
@@ -1978,10 +2058,10 @@ export default function App() {
         snapY: number;
       } | null = null;
 
-      for (const candidateNode of Object.values(appState.nodes)) {
-        if (candidateNode.id === tempConnection.sourceId) continue;
+      for (const candidateNode of Object.values(curState.nodes)) {
+        if (candidateNode.id === curTempConn.sourceId) continue;
         for (const candidatePort of PORTS) {
-          const coords = getNodePortCoords(appState.nodes, candidateNode.id, candidatePort);
+          const coords = getNodePortCoords(curState.nodes, candidateNode.id, candidatePort);
           if (!coords) continue;
           const dist = Math.hypot(curX - coords.x, curY - coords.y);
           if (dist <= APPROACH_RADIUS && (!bestTarget || dist < bestTarget.dist)) {
@@ -2011,7 +2091,7 @@ export default function App() {
         : null;
 
       setTempConnection({
-        ...tempConnection,
+        ...curTempConn,
         currentX: curX,
         currentY: curY,
         hoverTarget,
@@ -2019,35 +2099,39 @@ export default function App() {
       return;
     }
 
-    if (activeDragElement && canvasRef.current) {
-      const cRect = canvasRef.current.getBoundingClientRect();
-      const liveZoom = currentZoomRef.current;
-      const mouseCanvasX = (e.clientX - cRect.left) / liveZoom;
-      const mouseCanvasY = (e.clientY - cRect.top) / liveZoom;
+    const curDrag = activeDragElementRef.current;
+    if (curDrag) {
+      const mouseCanvasX = (pending.clientX - cRect.left) / liveZoom;
+      const mouseCanvasY = (pending.clientY - cRect.top) / liveZoom;
 
-      const deltaX = mouseCanvasX - activeDragElement.initialMouseX;
-      const deltaY = mouseCanvasY - activeDragElement.initialMouseY;
+      const deltaX = mouseCanvasX - curDrag.initialMouseX;
+      const deltaY = mouseCanvasY - curDrag.initialMouseY;
 
-      let finalX = activeDragElement.startX + deltaX;
-      let finalY = activeDragElement.startY + deltaY;
+      if (!dragSnapshotCapturedRef.current && Math.hypot(deltaX, deltaY) >= 0.5) {
+        dragPreActionSnapshotRef.current = captureCanvasSnapshot(curState);
+        dragSnapshotCapturedRef.current = true;
+      }
+
+      let finalX = curDrag.startX + deltaX;
+      let finalY = curDrag.startY + deltaY;
       let appliedDeltaX = deltaX;
       let appliedDeltaY = deltaY;
 
       let nextState: AppState = {
-        ...appState,
-        nodes: { ...appState.nodes },
-        texts: { ...appState.texts },
+        ...curState,
+        nodes: { ...curState.nodes },
+        texts: { ...curState.texts },
       };
       let nextHoveredContainer: string | null = null;
       let shouldExtendContainer = false;
 
-      if (activeDragElement.type === 'node') {
-        const node = nextState.nodes[activeDragElement.id];
+      if (curDrag.type === 'node') {
+        const node = nextState.nodes[curDrag.id];
         if (node) {
           const elW = 220;
           const elH = 171;
 
-          if (!e.altKey) {
+          if (!pending.altKey) {
             const snapResult = computeNodeSnap(
               finalX,
               finalY,
@@ -2056,20 +2140,19 @@ export default function App() {
               nextState.nodes,
               nextState.texts,
               undefined,
-              activeDragElement.isMultiDrag ? new Set(activeDragElement.movingIds) : undefined
+              curDrag.isMultiDrag ? new Set(curDrag.movingIds) : undefined
             );
             finalX = snapResult.x;
             finalY = snapResult.y;
-            appliedDeltaX = finalX - activeDragElement.startX;
-            appliedDeltaY = finalY - activeDragElement.startY;
+            appliedDeltaX = finalX - curDrag.startX;
+            appliedDeltaY = finalY - curDrag.startY;
             setSnapGuides(snapResult.guides);
-          } else if (snapGuides.length > 0) {
+          } else if (snapGuidesRef.current.length > 0) {
             setSnapGuides([]);
           }
 
-          if (!activeDragElement.isMultiDrag) {
+          if (!curDrag.isMultiDrag) {
             if (node.containerId) {
-              // Node stays attached to its container and extends container bounds dynamically as dragged
               shouldExtendContainer = true;
             } else {
               nextHoveredContainer = findOverlappingContainer(
@@ -2084,23 +2167,23 @@ export default function App() {
             }
           }
 
-          nextState.nodes[activeDragElement.id] = {
+          nextState.nodes[curDrag.id] = {
             ...node,
             x: `${finalX}px`,
             y: `${finalY}px`,
           };
         }
       } else {
-        if (snapGuides.length > 0) {
+        if (snapGuidesRef.current.length > 0) {
           setSnapGuides([]);
         }
-        const textEl = nextState.texts[activeDragElement.id];
+        const textEl = nextState.texts[curDrag.id];
         if (textEl) {
           const isContainerSelf = textEl.mode === 'container';
           const elW = textEl.width || 220;
           const elH = textEl.height || 100;
 
-          if (!activeDragElement.isMultiDrag) {
+          if (!curDrag.isMultiDrag) {
             if (!isContainerSelf && textEl.containerId) {
               shouldExtendContainer = true;
             } else if (!isContainerSelf) {
@@ -2116,7 +2199,7 @@ export default function App() {
             }
           }
 
-          nextState.texts[activeDragElement.id] = {
+          nextState.texts[curDrag.id] = {
             ...textEl,
             x: `${finalX}px`,
             y: `${finalY}px`,
@@ -2124,13 +2207,13 @@ export default function App() {
         }
       }
 
-      if (hoveredDropContainerId !== nextHoveredContainer) {
+      if (hoveredDropContainerIdRef.current !== nextHoveredContainer) {
         setHoveredDropContainerId(nextHoveredContainer);
       }
 
-      const movingIdSet = new Set(activeDragElement.movingIds);
-      if (activeDragElement.childrenOffsets.length > 0) {
-        activeDragElement.childrenOffsets.forEach((child) => {
+      const movingIdSet = new Set(curDrag.movingIds);
+      if (curDrag.childrenOffsets.length > 0) {
+        curDrag.childrenOffsets.forEach((child) => {
           const childX = `${child.startX + appliedDeltaX}px`;
           const childY = `${child.startY + appliedDeltaY}px`;
           if (child.type === 'node' && nextState.nodes[child.id]) {
@@ -2149,11 +2232,11 @@ export default function App() {
         });
       }
 
-      if (activeDragElement.isMultiDrag) {
+      if (curDrag.isMultiDrag) {
         const primaryContainerId =
-          activeDragElement.type === 'node'
-            ? nextState.nodes[activeDragElement.id]?.containerId
-            : nextState.texts[activeDragElement.id]?.containerId;
+          curDrag.type === 'node'
+            ? nextState.nodes[curDrag.id]?.containerId
+            : nextState.texts[curDrag.id]?.containerId;
         if (primaryContainerId && !movingIdSet.has(primaryContainerId)) {
           shouldExtendContainer = true;
         }
@@ -2166,7 +2249,39 @@ export default function App() {
         });
       }
 
+      appStateRef.current = nextState;
       setAppState(nextState);
+    }
+  };
+
+  // Global Pointer Move
+  const handleGlobalPointerMove = (e: React.PointerEvent) => {
+    if (
+      e.pointerType === 'touch' &&
+      (pinchStateRef.current || activeTouchPointsRef.current.size >= 2 || suppressTouchUntilZeroRef.current)
+    ) {
+      return;
+    }
+
+    if (isPanningCanvas && viewportRef.current) {
+      const x = e.pageX - viewportRef.current.offsetLeft;
+      const y = e.pageY - viewportRef.current.offsetTop;
+      const nextCamX = panStart.scrollLeft - (x - panStart.x) * 1.3;
+      const nextCamY = panStart.scrollTop - (y - panStart.y) * 1.3;
+      applyCameraTransform(currentZoomRef.current, nextCamX, nextCamY);
+      return;
+    }
+
+    if (selectionBox || tempConnection || activeDragElement) {
+      pendingDragMoveRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        altKey: e.altKey,
+        pointerType: e.pointerType,
+      };
+      if (dragMoveRafRef.current === null) {
+        dragMoveRafRef.current = requestAnimationFrame(flushPendingPointerMove);
+      }
     }
   };
 
@@ -2177,6 +2292,16 @@ export default function App() {
       (pinchStateRef.current || suppressTouchUntilZeroRef.current)
     ) {
       return;
+    }
+
+    if (dragMoveRafRef.current !== null) {
+      cancelAnimationFrame(dragMoveRafRef.current);
+      dragMoveRafRef.current = null;
+      if (pendingDragMoveRef.current && activeDragElementRef.current) {
+        flushPendingPointerMove();
+      } else {
+        pendingDragMoveRef.current = null;
+      }
     }
 
     if (isPanningCanvas) {
@@ -2330,14 +2455,15 @@ export default function App() {
 
     if (activeDragElement && activeProjectId) {
       const el = activeDragElement;
+      const latestState = appStateRef.current;
       const currentPrimaryX =
         el.type === 'node'
-          ? parseFloat(appState.nodes[el.id]?.x || '0')
-          : parseFloat(appState.texts[el.id]?.x || '0');
+          ? parseFloat(latestState.nodes[el.id]?.x || '0')
+          : parseFloat(latestState.texts[el.id]?.x || '0');
       const currentPrimaryY =
         el.type === 'node'
-          ? parseFloat(appState.nodes[el.id]?.y || '0')
-          : parseFloat(appState.texts[el.id]?.y || '0');
+          ? parseFloat(latestState.nodes[el.id]?.y || '0')
+          : parseFloat(latestState.texts[el.id]?.y || '0');
       const movedDist = Math.hypot(currentPrimaryX - el.startX, currentPrimaryY - el.startY);
 
       if (el.pendingShiftDeselect && movedDist < 2) {
@@ -2348,6 +2474,7 @@ export default function App() {
           return copy;
         });
         dragPreActionSnapshotRef.current = null;
+        dragSnapshotCapturedRef.current = false;
         dragStartContainerBoundsRef.current = null;
         setHoveredDropContainerId(null);
         setActiveDragElement(null);
@@ -2360,7 +2487,7 @@ export default function App() {
           if (dragPreActionSnapshotRef.current) {
             pushUndoSnapshot(dragPreActionSnapshotRef.current);
           }
-          const boundedState = updateContainerBounds(appState, {
+          const boundedState = updateContainerBounds(latestState, {
             syncToFirestore: false,
             extendOnly: true,
           });
@@ -2391,11 +2518,11 @@ export default function App() {
             if (
               t.mode === 'container' &&
               !savedTextIds.has(t.id) &&
-              appState.texts[t.id] &&
-              (t.x !== appState.texts[t.id].x ||
-                t.y !== appState.texts[t.id].y ||
-                t.width !== appState.texts[t.id].width ||
-                t.height !== appState.texts[t.id].height)
+              latestState.texts[t.id] &&
+              (t.x !== latestState.texts[t.id].x ||
+                t.y !== latestState.texts[t.id].y ||
+                t.width !== latestState.texts[t.id].width ||
+                t.height !== latestState.texts[t.id].height)
             ) {
               textsToSave.push(t);
             }
@@ -2407,6 +2534,18 @@ export default function App() {
         }
 
         dragPreActionSnapshotRef.current = null;
+        dragSnapshotCapturedRef.current = false;
+        dragStartContainerBoundsRef.current = null;
+        setHoveredDropContainerId(null);
+        setActiveDragElement(null);
+        setSnapGuides([]);
+        return;
+      }
+
+      // Plain click (zero real drag): skip Firestore writes and state cloning completely
+      if (movedDist < 0.5) {
+        dragPreActionSnapshotRef.current = null;
+        dragSnapshotCapturedRef.current = false;
         dragStartContainerBoundsRef.current = null;
         setHoveredDropContainerId(null);
         setActiveDragElement(null);
@@ -2415,9 +2554,9 @@ export default function App() {
       }
 
       const nextState: AppState = {
-        ...appState,
-        nodes: { ...appState.nodes },
-        texts: { ...appState.texts },
+        ...latestState,
+        nodes: { ...latestState.nodes },
+        texts: { ...latestState.texts },
       };
       const forceSyncIds: string[] = [];
 
@@ -2439,7 +2578,6 @@ export default function App() {
             ignoredId
           );
 
-          // If node was unlinked and now dropped outside its old container (or into a new one), it's ready for future groupings
           if (ignoredId) {
             const oldContainer = nextState.texts[ignoredId];
             const stillInOld = oldContainer
@@ -2539,6 +2677,7 @@ export default function App() {
         }
         dragPreActionSnapshotRef.current = null;
       }
+      dragSnapshotCapturedRef.current = false;
       dragStartContainerBoundsRef.current = null;
       appStateRef.current = boundedState;
       setAppState(boundedState);
@@ -4245,6 +4384,165 @@ export default function App() {
     }
   };
 
+  // Keep filter visibility sets synced for RAF pointer handlers
+  hiddenNodeIdsRef.current = hiddenNodeIds;
+  hiddenTextIdsRef.current = hiddenTextIds;
+
+  // Pause background canvas animations (dot grid & SVG dash flow) whenever a full-screen modal covers the canvas
+  const isCanvasOccluded = Boolean(
+    adminConsoleOpen ||
+      architectureModalOpen ||
+      exportModalOpen ||
+      activeEditNodeId ||
+      pinningNodeId ||
+      mapViewerNodeId ||
+      galleryModalState.open ||
+      globalVideoModalOpen ||
+      actorLibraryState.open ||
+      inspectedActor ||
+      videoSelectCol ||
+      videoPlayerTarget ||
+      archiveModalOpen ||
+      labelManagerOpen ||
+      apiKeyModalOpen ||
+      keyboardShortcutsModalOpen ||
+      aiImageModalState ||
+      sketchStudioState
+  );
+
+  // Permanently stable callback wrappers so React.memo on WorkflowNodeCard, CanvasTextCard, and ConnectionLines holds
+  const canvasHandlersRef = useRef({
+    pushUndoSnapshot,
+    handleDeleteText,
+    handleUnlinkText,
+    handleUpdateText,
+    handleFitContainerToNodes,
+    handleUnlinkNode,
+    handleUpdateNode,
+    handleUploadNodeImage,
+    totalSelectedCount,
+  });
+  canvasHandlersRef.current = {
+    pushUndoSnapshot,
+    handleDeleteText,
+    handleUnlinkText,
+    handleUpdateText,
+    handleFitContainerToNodes,
+    handleUnlinkNode,
+    handleUpdateNode,
+    handleUploadNodeImage,
+    totalSelectedCount,
+  };
+
+  const handleClickConnectionStable = useCallback((connectionId: string, x: number, y: number) => {
+    setActiveLinePopover({ connectionId, x, y });
+  }, []);
+
+  const handleCommitConnectionShapeStable = useCallback(
+    (connectionId: string, updates: Partial<Pick<Connection, 'angleOffset' | 'curveOffset'>>) => {
+      const projId = activeProjectIdRef.current;
+      if (!projId || isReadOnlyRef.current) return;
+      const targetConn = appStateRef.current.connections.find((c) => c.id === connectionId);
+      if (!targetConn) return;
+      canvasHandlersRef.current.pushUndoSnapshot();
+      const updatedConn = { ...targetConn, ...updates };
+      if (updates.angleOffset === undefined && 'angleOffset' in updates) {
+        delete updatedConn.angleOffset;
+      }
+      if (updates.curveOffset === undefined && 'curveOffset' in updates) {
+        delete updatedConn.curveOffset;
+      }
+      setAppState((prev) => {
+        const next = {
+          ...prev,
+          connections: prev.connections.map((c) => (c.id === connectionId ? updatedConn : c)),
+        };
+        appStateRef.current = next;
+        return next;
+      });
+      saveConnectionToFirestore(projId, updatedConn);
+    },
+    []
+  );
+
+  const handleOpenTextSettingsStable = useCallback((id: string, e: React.MouseEvent) => {
+    setActiveTextPopover({ elementId: id, x: e.clientX, y: e.clientY });
+  }, []);
+
+  const handleOpenTextLabelPickerStable = useCallback((id: string, e: React.MouseEvent) => {
+    setLabelPickerTarget({ mode: 'text', targetId: id, x: e.clientX, y: e.clientY });
+  }, []);
+
+  const handleDeleteTextStable = useCallback((id: string) => {
+    if (selectedItemsRef.current[id] && canvasHandlersRef.current.totalSelectedCount > 1) {
+      setBatchDeleteOpen(true);
+    } else {
+      canvasHandlersRef.current.handleDeleteText(id);
+    }
+  }, []);
+
+  const handleUnlinkTextStable = useCallback((id: string) => {
+    canvasHandlersRef.current.handleUnlinkText(id);
+  }, []);
+
+  const handleUpdateTextStable = useCallback((id: string, updates: Partial<TextElement>) => {
+    canvasHandlersRef.current.handleUpdateText(id, updates);
+  }, []);
+
+  const handleFitContainerStable = useCallback((id: string) => {
+    canvasHandlersRef.current.handleFitContainerToNodes(id);
+  }, []);
+
+  const handleStartPortDragStable = useCallback(
+    (nodeId: string, port: 'top' | 'bottom' | 'left' | 'right', e: React.PointerEvent) => {
+      if (!canvasRef.current) return;
+      const cRect = canvasRef.current.getBoundingClientRect();
+      const fallbackX = (e.clientX - cRect.left) / currentZoomRef.current;
+      const fallbackY = (e.clientY - cRect.top) / currentZoomRef.current;
+      const portCoords = getNodePortCoords(appStateRef.current.nodes, nodeId, port);
+      const startX = portCoords ? portCoords.x : fallbackX;
+      const startY = portCoords ? portCoords.y : fallbackY;
+      setTempConnection({
+        sourceId: nodeId,
+        sourcePort: port,
+        startX,
+        startY,
+        currentX: fallbackX,
+        currentY: fallbackY,
+        hoverTarget: null,
+      });
+    },
+    []
+  );
+
+  const handleOpenNodeDashboardStable = useCallback((id: string) => {
+    setActiveEditNodeId(id);
+  }, []);
+
+  const handleOpenNodeLabelPickerStable = useCallback((id: string, e: React.MouseEvent) => {
+    setLabelPickerTarget({ mode: 'node', targetId: id, x: e.clientX, y: e.clientY });
+  }, []);
+
+  const handleDeleteNodeRequestStable = useCallback((id: string) => {
+    if (selectedItemsRef.current[id] && canvasHandlersRef.current.totalSelectedCount > 1) {
+      setBatchDeleteOpen(true);
+    } else {
+      setDeleteWarningNodeId(id);
+    }
+  }, []);
+
+  const handleUnlinkNodeStable = useCallback((id: string) => {
+    canvasHandlersRef.current.handleUnlinkNode(id);
+  }, []);
+
+  const handleUpdateNodeTitleStable = useCallback((id: string, title: string) => {
+    canvasHandlersRef.current.handleUpdateNode(id, { title });
+  }, []);
+
+  const handleNodeImagePasteStable = useCallback((id: string, file: File) => {
+    canvasHandlersRef.current.handleUploadNodeImage(id, file);
+  }, []);
+
   if (!authReady) {
     return (
       <div className="w-screen h-screen bg-[#c9c6bd] dark:bg-neutral-950 text-[#2b2924] dark:text-neutral-200 flex items-center justify-center">
@@ -4493,6 +4791,7 @@ export default function App() {
           zoomTrigger={zoom}
           onRegisterRender={registerDotGridRender}
           styleSettings={canvasStyle}
+          paused={isCanvasOccluded}
         />
         <LabelFilterBar
           labels={appState.labels}
@@ -4532,6 +4831,7 @@ export default function App() {
         <div
           ref={canvasRef}
           data-pan-mode={isSpacePressed || canvasToolMode === 'pan' ? 'true' : 'false'}
+          data-canvas-paused={isCanvasOccluded || isPanningCanvas ? 'true' : 'false'}
           style={{
             width: 5000,
             height: 5000,
@@ -4555,33 +4855,8 @@ export default function App() {
             matchedNodeIds={matchedNodeIds}
             hiddenNodeIds={hiddenNodeIds}
             onSnapGuidesChange={setSnapGuides}
-            onClickConnection={(connectionId, x, y) => {
-              setActiveLinePopover({ connectionId, x, y });
-            }}
-            onCommitConnectionShape={(connectionId, updates) => {
-              if (!activeProjectId || isReadOnly) return;
-              const targetConn = appStateRef.current.connections.find((c) => c.id === connectionId);
-              if (!targetConn) return;
-              pushUndoSnapshot();
-              const updatedConn = { ...targetConn, ...updates };
-              if (updates.angleOffset === undefined && 'angleOffset' in updates) {
-                delete updatedConn.angleOffset;
-              }
-              if (updates.curveOffset === undefined && 'curveOffset' in updates) {
-                delete updatedConn.curveOffset;
-              }
-              setAppState((prev) => {
-                const next = {
-                  ...prev,
-                  connections: prev.connections.map((c) =>
-                    c.id === connectionId ? updatedConn : c
-                  ),
-                };
-                appStateRef.current = next;
-                return next;
-              });
-              saveConnectionToFirestore(activeProjectId, updatedConn);
-            }}
+            onClickConnection={handleClickConnectionStable}
+            onCommitConnectionShape={handleCommitConnectionShapeStable}
           />
 
           {/* Smart Alignment Snap Guides */}
@@ -4670,22 +4945,12 @@ export default function App() {
                     ? 'match'
                     : 'dimmed'
                 }
-                onOpenSettings={(id, e) => {
-                  setActiveTextPopover({ elementId: id, x: e.clientX, y: e.clientY });
-                }}
-                onOpenLabelPicker={(id, e) => {
-                  setLabelPickerTarget({ mode: 'text', targetId: id, x: e.clientX, y: e.clientY });
-                }}
-                onDelete={(id) => {
-                  if (selectedItems[id] && totalSelectedCount > 1) {
-                    setBatchDeleteOpen(true);
-                  } else {
-                    handleDeleteText(id);
-                  }
-                }}
-                onUnlink={handleUnlinkText}
-                onUpdateText={handleUpdateText}
-                onFitContainer={handleFitContainerToNodes}
+                onOpenSettings={handleOpenTextSettingsStable}
+                onOpenLabelPicker={handleOpenTextLabelPickerStable}
+                onDelete={handleDeleteTextStable}
+                onUnlink={handleUnlinkTextStable}
+                onUpdateText={handleUpdateTextStable}
+                onFitContainer={handleFitContainerStable}
               />
             </div>
           ))}
@@ -4726,38 +4991,13 @@ export default function App() {
                   activeDragElement.id === node.id &&
                   Boolean(hoveredDropContainerId)
                 }
-                onStartPortDrag={(nodeId, port, e) => {
-                  if (!canvasRef.current) return;
-                  const cRect = canvasRef.current.getBoundingClientRect();
-                  const fallbackX = (e.clientX - cRect.left) / currentZoomRef.current;
-                  const fallbackY = (e.clientY - cRect.top) / currentZoomRef.current;
-                  const portCoords = getNodePortCoords(appState.nodes, nodeId, port);
-                  const startX = portCoords ? portCoords.x : fallbackX;
-                  const startY = portCoords ? portCoords.y : fallbackY;
-                  setTempConnection({
-                    sourceId: nodeId,
-                    sourcePort: port,
-                    startX,
-                    startY,
-                    currentX: fallbackX,
-                    currentY: fallbackY,
-                    hoverTarget: null,
-                  });
-                }}
-                onOpenDashboard={(id) => setActiveEditNodeId(id)}
-                onOpenLabelPicker={(id, e) => {
-                  setLabelPickerTarget({ mode: 'node', targetId: id, x: e.clientX, y: e.clientY });
-                }}
-                onDeleteRequest={(id) => {
-                  if (selectedItems[id] && totalSelectedCount > 1) {
-                    setBatchDeleteOpen(true);
-                  } else {
-                    setDeleteWarningNodeId(id);
-                  }
-                }}
-                onUnlinkContainer={handleUnlinkNode}
-                onUpdateTitle={(id, title) => handleUpdateNode(id, { title })}
-                onImagePaste={(id, file) => handleUploadNodeImage(id, file)}
+                onStartPortDrag={handleStartPortDragStable}
+                onOpenDashboard={handleOpenNodeDashboardStable}
+                onOpenLabelPicker={handleOpenNodeLabelPickerStable}
+                onDeleteRequest={handleDeleteNodeRequestStable}
+                onUnlinkContainer={handleUnlinkNodeStable}
+                onUpdateTitle={handleUpdateNodeTitleStable}
+                onImagePaste={handleNodeImagePasteStable}
               />
             </div>
           ))}
